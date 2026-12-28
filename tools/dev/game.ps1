@@ -4,9 +4,16 @@ Inkypaint as it is, aimed at the lobby of tools/dev/lobby.ps1 by its own setting
 
     tools/dev/game.ps1 -Work <prepared game folder> [-Name ann] [-Offline]
 
+With the network of tools/dev/network.ps1, which has accounts and seats, a player signs in as in a launcher:
+
+    tools/dev/game.ps1 -Work <prepared game folder> -Name PlayerOne -Pin 111111
+
+Two games at once: one for each name. A controller plays in every window, even one behind; the keyboard and mouse only in
+the window in front. So for two players on one PC, no controller.
+
 Each name has a save of its own in <work>/saves. The log is scratch/dev/game-<name>.log.
 #>
-param([Parameter(Mandatory)][string]$Work, [ValidatePattern('^[A-Za-z0-9_-]{1,10}$')][string]$Name = "ann", [switch]$Offline)
+param([Parameter(Mandatory)][string]$Work, [ValidatePattern('^[A-Za-z0-9_-]{1,10}$')][string]$Name = "ann", [string]$Pin, [switch]$Offline)
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path "$PSScriptRoot/../..").Path
 $Work = (Resolve-Path $Work).Path
@@ -14,6 +21,15 @@ $Data = Join-Path $Root "scratch/dev/server"
 $env:DM_ROMFS = "$Work\extract\RomFS.img"
 $env:DM_PC_SHADER_DIR = "$Work\pc-spv-light"
 $env:DM_PC_PIPELINE_CACHE = "$Work\pc\vk-pipeline-win.cache"
+if ($Pin) {
+    # Two games would write the one file: each has a copy. A new one every time: the copy PlayerTwo's game had saved lost
+    # the graphics device twice, in the same place, and no game that started from the first file did (2026-12-27).
+    $cache = "$Work\pc\vk-pipeline-$Name.cache"
+    if (Test-Path $env:DM_PC_PIPELINE_CACHE) { Copy-Item $env:DM_PC_PIPELINE_CACHE $cache -Force }
+    $env:DM_PC_PIPELINE_CACHE = $cache
+    $env:DM_PC_TV_RESOLUTION = "720p"
+    $env:DM_PC_TITLE = $Name
+}
 $env:DM_PC_ASYNC_PIPELINES = "1"
 $env:DM_PC_FPS = "60"
 $env:DM_PC_WINDOW = "1"
@@ -34,7 +50,41 @@ try {
         $env:INKYPAINT_GRID0_STDIN = ""
         & $exe @run *> $log
     } else {
+        # What Inkypaint's own launcher gives an online game. Without them its friends and news calls fail, and the game
+        # shows a communication error at the door of its lobby (2026-12-27). No friends; and no news, but the folder of
+        # its region has to be there with a file in it.
+        $online = Join-Path $Root "scratch/dev/online-$Name"
+        New-Item -ItemType Directory -Force "$online\images" | Out-Null
+        foreach ($region in "us", "eu", "jp", "ap") {
+            New-Item -ItemType Directory -Force "$online\bcat\$region-default" | Out-Null
+            Set-Content "$online\bcat\$region-default\none.txt" "no news"
+        }
+        # The console's own friend list: the game shows a friend's room only if the friend is in it, whatever the server
+        # says. One record of 248 bytes each: account, title, state (2: playing), favourite, name; the rest is zero.
+        # The accounts are those the network of network.ps1 gives its two players.
+        $accounts = [ordered]@{ PlayerOne = "212e5ad90d5f5e69"; PlayerTwo = "7f891319729a51bc" }
+        $records = [System.Collections.Generic.List[byte]]::new()
+        if ($Pin) {
+            foreach ($friend in $accounts.Keys | Where-Object { $_ -ne $Name }) {
+                $record = [byte[]]::new(248)
+                [BitConverter]::GetBytes([Convert]::ToUInt64($accounts[$friend], 16)).CopyTo($record, 0)
+                [BitConverter]::GetBytes([uint64]0x0100C2500FC20000).CopyTo($record, 8)
+                [BitConverter]::GetBytes([uint32]2).CopyTo($record, 16)
+                [Text.Encoding]::UTF8.GetBytes($friend).CopyTo($record, 21)
+                $records.AddRange($record)
+            }
+        }
+        [IO.File]::WriteAllBytes("$online\friends.bin", $records.ToArray())
+        $env:DM_GRID0_FRIENDS = "$online\friends.bin"
+        $env:DM_GRID0_IMAGES = "$online\images"
+        $env:DM_GRID0_BCAT = "$online\bcat"
+        $env:DM_GRID0_BCAT_SYNC = "1"
         $env:INKYPAINT_GRID0_STDIN = "1"
+        if ($Pin) {
+            & "$Root\rust\target\release\examples\dev_player.exe" "http://127.0.0.1:7971" "http://127.0.0.1:7972" $Name $Pin -- $exe @run *> $log
+            "game exit $LASTEXITCODE, log $log"
+            return
+        }
         $login = & "$Root\rust\target\release\examples\dev_login.exe" "$Data\keys\seat-ed25519.key" k1 $Name
         if ($LASTEXITCODE) { throw "dev_login failed" }
         $login | & $exe @run *> $log

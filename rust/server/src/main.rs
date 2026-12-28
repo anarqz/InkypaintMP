@@ -8,6 +8,6 @@ use npln_server::Game;
 
 #[tokio::main]
 async fn main() {
-    let rules = std::sync::Arc::new(inkypaintmp_rules::Rules);
+    let rules = std::sync::Arc::new(inkypaintmp_rules::Rules::default());
     npln_server::run_game(inkypaintmp_rules::PRODUCT, Game::Npln(rules), seat::Options::default()).await
 }

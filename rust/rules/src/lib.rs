@@ -6,7 +6,16 @@
 //! Every `GameRules` method has the answer of a game with no rules of its own. Add a method only when the game's
 //! traffic shows it needs one, with a test.
 
-use lobby::GameRules;
+use lobby::value::{Fields, Value};
+use lobby::rules::MatchGroup;
+use lobby::{code, toyohr, GameRules, SessionRules};
+
+mod records;
+mod referee;
+mod saves;
+mod schedule;
+
+use schedule::FEST;
 
 /// InkypaintMP's names: seat tickets start with `ink1.`, the server reads `INKYPAINTMP_*` and keeps its files in
 /// `inkypaintmp-data`. Beholder and the Identity Provider know it as `inkypaintmp`.
@@ -22,19 +31,146 @@ pub const PRODUCT: product::Product = product::Product {
 /// The hosts this game asks for, besides the usual ones of these services: its tenant's own host.
 const OWN_HOSTS: [&str; 1] = ["*.p.npln.n.srv.nintendo.net"];
 
-/// The game's rules. So far only what a first sign-in needs: nothing of its modes is known yet.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Rules;
+/// The game's tenant. It aborts on a name under `tenants/current` where it reads one.
+const TENANT: &str = "tenants/t-dce9377b-lp1";
+
+/// The game keeps 31 characters of a user id: the message it sends itself at sign-in is to the first 31 of the 36 it
+/// was given (2026-12-27). Players have no more than that.
+const USER_ID_LEN: usize = 31;
+
+/// What a search says of itself that must be equal for two of them to meet: the build and its data, the festival, the
+/// job, the mode within a config.
+const MEET: [&str; 9] =
+    ["match_hash", "x_rank_region", "fest_id", "tournament_id", "game_mode", "game_rule", "fest_region", "shift_id", "league_part_id"];
+
+/// A mode's config, without the collection it is in.
+fn config(mode: &str) -> &str {
+    mode.rsplit('/').next().unwrap_or(mode)
+}
+
+/// Whether friends bring each other to sessions of `mode`: a party (`join_room_*`) or a private battle or job. The
+/// others are for whoever searches.
+fn for_friends(mode: &str) -> bool {
+    let mode = config(mode);
+    mode.starts_with("join_room_") || matches!(mode, "private_match_config" | "coop_private_config")
+}
+
+/// The game's rules: what it needs to sign in, to open its lobby and to play.
+#[derive(Clone, Debug, Default)]
+pub struct Rules {
+    saves: saves::Saves,
+}
 
 impl GameRules for Rules {
+    fn default_tenant(&self) -> &str {
+        TENANT
+    }
+
+    fn user_id(&self, tenant: &str, id: &str) -> String {
+        if tenant == TENANT { id.get(..USER_ID_LEN).unwrap_or(id).to_owned() } else { id.to_owned() }
+    }
+
+    fn detailed_not_found(&self) -> bool {
+        true
+    }
+
+    fn call(&self, path: &str, user: &str, _name: Option<&str>, body: &[u8], now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
+        match path {
+            // None. An empty OK makes the game abort.
+            toyohr::GET_VIOLATION => Some(Err((code::NOT_FOUND, "no violation".into()))),
+            // Nobody has put anything there.
+            toyohr::LOCKER_DOCUMENTS | toyohr::CANOLA_DOCUMENTS => Some(Ok(Vec::new())),
+            toyohr::RUN_QUERY => Some(Ok(toyohr::no_documents(now as u64))),
+            toyohr::GET_DOCUMENT => Some(self.saves.document(user, body, now as u64)),
+            toyohr::INITIALIZE_ATTRIBUTES => Some(self.saves.first_record(user, body)),
+            toyohr::CREATE_FEST_POWER => Some(fest_power(user, body, now as u64)),
+            _ => schedule::answer(TENANT, path, body, now).map(Ok).or_else(|| self.saves.answer(TENANT, path, user, body, now)),
+        }
+    }
+
     fn host_names(&self) -> Vec<String> {
         lobby::rules::HOST_NAMES.iter().chain(&OWN_HOSTS).map(|h| (*h).to_owned()).collect()
+    }
+
+    /// A private battle holds ten, two of them watching; a party as many as its name says; a job four; a battle eight.
+    fn capacity(&self, mode: &str) -> Option<usize> {
+        let mode = config(mode);
+        let party = mode.strip_prefix("join_room_").and_then(|m| m.split('_').next()).and_then(|n| n.parse().ok());
+        let battle = ["regular_match", "bankara_match", "x_match", "fest_match", "league_match"].iter().any(|b| mode.starts_with(b));
+        match mode {
+            "private_match_config" => Some(10),
+            "minigame_config" => Some(2),
+            _ if mode.starts_with("coop_") => Some(4),
+            _ if battle => Some(8),
+            _ => party.filter(|n| (2..=10).contains(n)),
+        }
+    }
+
+    /// A match begins with all its players: the game starts no battle with fewer.
+    fn match_group(&self, mode: &str, attributes: &Fields) -> Option<MatchGroup> {
+        let players = self.capacity(mode).filter(|_| !for_friends(mode))?;
+        let key: Vec<String> = MEET.iter().filter_map(|k| attributes.get(k).map(|v| format!("{k}={v:?}"))).collect();
+        Some(MatchGroup { key: key.join(" "), players })
+    }
+
+    /// A party stays together while it plays the matches it finds.
+    fn dual_sessions(&self, _mode: &str) -> bool {
+        true
+    }
+
+    fn side_session(&self, mode: &str) -> bool {
+        !for_friends(mode)
+    }
+
+    fn session_settings(&self, _mode: &str) -> bool {
+        true
+    }
+
+    fn members_by_user(&self, _mode: &str) -> bool {
+        true
+    }
+
+    fn numbers_by_session(&self, _mode: &str) -> bool {
+        true
+    }
+
+    /// `cp`: whether it can be joined.
+    fn room_open(&self, _mode: &str, meta: &Fields) -> bool {
+        meta.get("cp") != Some(&Value::Bool(false))
+    }
+
+    fn lobby_kind(&self, mode: &str) -> &'static str {
+        if config(mode).starts_with("coop_") { "job" } else { "battle" }
+    }
+
+    fn session(&self, lobby: &str, mode: &str, _build: Option<&'static str>) -> Box<dyn SessionRules> {
+        Box::new(referee::Referee::new(lobby, config(mode)))
+    }
+
+    fn may_write(&self, name: &str, writer: &str, ussid: u32) -> bool {
+        referee::may_write(name, writer, ussid)
     }
 
     // The game's flow is still being learned.
     fn traces_documents(&self, _mode: &str) -> bool {
         true
     }
+}
+
+/// The game wants a record of the festival it was told of ([`schedule::FEST`]) before it opens its lobby. That festival
+/// never begins, so these are the numbers of a player who has not played.
+fn fest_power(user: &str, body: &[u8], now: u64) -> Result<Vec<u8>, (u32, String)> {
+    let asked = toyohr::fest_power_fields(body).map_err(|e| (code::INVALID_ARGUMENT, e.to_string()))?;
+    let mut fields = Fields::new()
+        .with("fest_power_rate", Value::Double(1500.0))
+        .with("fest_power_rd", Value::Double(350.0))
+        .with("fest_power_vol", Value::Double(0.06))
+        .with("fest_power_battle_num", Value::Int(0));
+    if let Some(id) = asked.get("fest_id") {
+        fields = fields.with("fest_id", id.clone());
+    }
+    let (name, document) = (format!("{TENANT}/users/{user}"), format!("{TENANT}/documents/services/GameRecord/users/{user}"));
+    Ok(toyohr::fest_power(&format!("{name}/festPowerMeasurements/{FEST}"), &fields, now, &format!("{document}/FestPowerMeasurements/{FEST}")))
 }
 
 #[cfg(test)]
@@ -50,7 +186,7 @@ mod tests {
     /// A `*` in a certificate stands for one part of a name, so each form of a host needs its own.
     #[test]
     fn the_certificate_covers_the_hosts_the_game_asks_for() {
-        let names = Rules.host_names();
+        let names = Rules::default().host_names();
         let covered = |host: &str| {
             names.iter().any(|n| match n.strip_prefix("*.") {
                 Some(rest) => host.split_once('.').is_some_and(|(_, r)| r == rest),
@@ -61,5 +197,58 @@ mod tests {
         assert!(covered("gamesync.npln.nintendo.net"));
         assert!(covered("tenant.lp1.t.npln.srv.nintendo.net"));
         assert!(!covered("example.com"));
+    }
+
+    #[test]
+    fn a_room_holds_what_its_mode_says() {
+        let rules = Rules::default();
+        let of = |mode: &str| rules.capacity(&format!("tenants/current/matchmakingConfigs/{mode}"));
+        assert_eq!((of("private_match_config"), of("join_room_4_no_referee_config"), of("coop_private_config")), (Some(10), Some(4), Some(4)));
+        assert_eq!((of("regular_match_config"), of("x_match_config"), of("minigame_config")), (Some(8), Some(8), Some(2)));
+        assert_eq!((of("join_room_99_config"), of("something_config")), (None, None));
+    }
+
+    #[test]
+    fn only_searches_of_the_same_match_meet() {
+        let rules = Rules::default();
+        let wants = |hash: i64| Fields::new().with("match_hash", Value::Int(hash)).with("uid", Value::str(hash.to_string()));
+        let group = |mode: &str, hash: i64| rules.match_group(mode, &wants(hash));
+        let of = |hash| group("regular_match_config", hash).unwrap();
+        assert_eq!((of(1).players, &of(1).key), (8, &of(1).key));
+        assert_ne!(of(1).key, of(2).key);
+        assert!(!of(1).key.contains("uid"), "who searches is no part of what for");
+        for mode in ["private_match_config", "join_room_4_no_referee_config", "coop_private_config"] {
+            assert_eq!(group(mode, 1), None, "{mode}");
+            assert!(!rules.side_session(mode), "{mode}");
+        }
+        assert!(rules.side_session("regular_match_config") && rules.dual_sessions("regular_match_config"));
+    }
+
+    #[test]
+    fn a_room_is_shut_by_its_settings_only() {
+        let rules = Rules::default();
+        let open = |f: Fields| rules.room_open("private_match_config", &f);
+        assert!(open(Fields::new()) && open(Fields::new().with("cp", Value::Bool(true))));
+        assert!(!open(Fields::new().with("cp", Value::Bool(false))));
+    }
+
+    /// Every call the game makes on its way into its lobby has an answer, and none is an empty violation.
+    #[test]
+    fn the_way_into_the_lobby_is_answered() {
+        let dir = saves::tests::Folder::new("way");
+        let rules = Rules { saves: saves::Saves::at(dir.0.clone()) };
+        let id = rules.user_id(TENANT, "9f3cac10-3fba-5e84-a27a-7dcd23d9966e");
+        assert_eq!(id.len(), 31);
+        assert!(lobby::users::is_user_id(&id));
+        let call = |path: &str| rules.call(path, &id, None, &[], 1_798_400_000.0);
+        for path in [
+            toyohr::VS_SCHEDULES, toyohr::VS_PARAMS, toyohr::COOP_SCHEDULES, toyohr::SEASON_SCHEDULES, toyohr::LEAGUE_SCHEDULES,
+            toyohr::LOCKER_DOCUMENTS, toyohr::CANOLA_DOCUMENTS, toyohr::RUN_QUERY, toyohr::FEST_SCHEDULE, toyohr::INITIALIZE_ATTRIBUTES,
+            toyohr::CREATE_FEST_POWER,
+        ] {
+            assert!(call(path).expect(path).is_ok(), "{path}");
+        }
+        assert_eq!(call(toyohr::GET_VIOLATION).unwrap().unwrap_err().0, 5);
+        assert!(call("/nn.npln.toyohr.v1.Replay/ResolveReplayCode").is_none());
     }
 }

@@ -1001,17 +1001,23 @@ version = "0.1.0"
 dependencies = [
  "lobby",
  "product",
+ "tracing",
 ]
 
 [[package]]
 name = "inkypaintmp-server"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "ed25519-dalek",
+ "identity",
  "inkypaintmp-rules",
  "lobby",
  "npln-server",
  "product",
+ "reqwest",
  "seat",
+ "serde_json",
  "ticket",
  "tokio",
 ]
