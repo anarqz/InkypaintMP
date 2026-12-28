@@ -1,0 +1,10 @@
+# What is the game's own in the lobby, and what is InkypaintMP's own in the names.
+[package]
+name = "inkypaintmp-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+product.workspace = true
+lobby.workspace = true

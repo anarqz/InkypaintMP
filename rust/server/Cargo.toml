@@ -1,0 +1,21 @@
+[package]
+name = "inkypaintmp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+# The InkypaintMP server: `server` (Linux), `server.exe` (Windows).
+name = "server"
+path = "src/main.rs"
+
+[dependencies]
+inkypaintmp-rules = { path = "../rules" }
+npln-server.workspace = true
+seat.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+lobby.workspace = true
+product.workspace = true
+ticket.workspace = true
