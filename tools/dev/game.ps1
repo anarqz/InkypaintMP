@@ -11,9 +11,13 @@ With the network of tools/dev/network.ps1, which has accounts and seats, a playe
 Two games at once: one for each name. A controller plays in every window, even one behind; the keyboard and mouse only in
 the window in front. So for two players on one PC, no controller.
 
+With -Mod the game goes online by the mod itself (rust/mod, built before) and not by those settings: the runtime loads it as
+in a release, with a made-up account and the test network's server chosen as the launcher would. -Script and -Frames are
+the runtime's own scripted buttons and saved frames (DM_PC_INPUT_SCRIPT, DM_PC_DUMP_FRAMES), into scratch/dev/frames-<name>.
+
 Each name has a save of its own in <work>/saves. The log is scratch/dev/game-<name>.log.
 #>
-param([Parameter(Mandatory)][string]$Work, [ValidatePattern('^[A-Za-z0-9_-]{1,10}$')][string]$Name = "ann", [string]$Pin, [switch]$Offline)
+param([Parameter(Mandatory)][string]$Work, [ValidatePattern('^[A-Za-z0-9_-]{1,10}$')][string]$Name = "ann", [string]$Pin, [switch]$Offline, [switch]$Mod, [string]$Script, [string]$Frames, [int]$StopFrame)
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path "$PSScriptRoot/../..").Path
 $Work = (Resolve-Path $Work).Path
@@ -41,12 +45,40 @@ $env:DM_GRID0_CA_FILE = "$Data\keys\lobby-cert.pem"
 # Not DM_PC_NET_TRACE=1: on Windows its log line clears the "in progress" of a connect, and the game takes it for a failure.
 $env:DM_GRID0_PIA_TRACE = "1"
 New-Item -ItemType Directory -Force $env:DM_SAVE | Out-Null
+if ($Script) { $env:DM_PC_INPUT_SCRIPT = $Script }
+if ($StopFrame) { $env:DM_PC_STOP_FRAME = $StopFrame }
+if ($Frames) {
+    $shots = Join-Path $Root "scratch/dev/frames-$Name"
+    New-Item -ItemType Directory -Force $shots | Out-Null
+    $env:DM_PC_DUMP_FRAME = "$shots\f"
+    $env:DM_PC_DUMP_FRAMES = $Frames
+}
 $run = @("$Work\pc\linked", "--boot", "$Work\profile\0100C2500FC20000\game.tsv")
 $exe = "$Work\pc\build\aot\inkypaint-aot-run.exe"
 $log = Join-Path $Root "scratch/dev/game-$Name.log"
 Push-Location $Work
 try {
-    if ($Offline) {
+    if ($Mod) {
+        if (-not $Pin) { throw "-Mod needs -Pin: the account of tools/dev/network.ps1" }
+        $data_ = Join-Path $Root "scratch/dev/mod-$Name"
+        $plugin = "$data_\mods\InkypaintMP\plugin"
+        New-Item -ItemType Directory -Force $plugin, "$data_\mod-settings" | Out-Null
+        Copy-Item "$Root\rust\target\release\inkypaintmp_mod.dll" $plugin -Force
+        Set-Content "$data_\mod-settings\InkypaintMP.ini" "server=http://127.0.0.1:7970"
+        & "$Root\rust\target\release\examples\dev_account.exe" "$data_\accounts" "http://127.0.0.1:7971" $Name $Pin
+        if ($LASTEXITCODE) { throw "dev_account failed" }
+        $env:DM_MODS_DIR = "$data_\mods"
+        $env:DM_PLUGINS = "InkypaintMP"
+        $env:INFINITY_ACCOUNTS_DIR = "$data_\accounts"
+        $env:INFINITY_IDENTITY = "http://127.0.0.1:7971"
+        $env:INFINITY_BEHOLDER = "http://127.0.0.1:7972"
+        # Nothing answers there: what goes online goes by the mod.
+        $env:DM_GRID0_SERVER = "127.0.0.1:9"
+        $env:DM_GRID0_CA_FILE = ""
+        $env:DM_NICK = ""
+        $env:INKYPAINT_GRID0_STDIN = ""
+        & $exe @run *> $log
+    } elseif ($Offline) {
         $env:INKYPAINT_GRID0_STDIN = ""
         & $exe @run *> $log
     } else {

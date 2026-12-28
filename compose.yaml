@@ -1,0 +1,59 @@
+# Your own InkypaintMP server: seats and the game lobby, in one container.
+#
+#   cp .env.example .env      # set INKYPAINTMP_PUBLIC_IP and INKYPAINTMP_DOMAIN
+#   docker compose --profile https up -d --build
+#
+# Persistent custom settings (e.g. [registry] reserved_names, [lobby] ban_enforce)
+# go into server.local.toml inside the data volume; every start merges it into server.toml.
+# Needs a Linux host (host networking: the lobby must see players' real addresses).
+# On Windows or macOS, build rust/ and run `server host` instead (README.md).
+
+name: inkypaintmp
+
+services:
+  server:
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile
+    image: inkypaintmp-server:local
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - inkypaintmp-data:/data
+    ulimits:
+      nofile: 65536
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    environment:
+      INKYPAINTMP_PUBLIC_IP: ${INKYPAINTMP_PUBLIC_IP:?set INKYPAINTMP_PUBLIC_IP in .env}
+      INKYPAINTMP_NAME: ${INKYPAINTMP_NAME:-inkypaintmp}
+      INKYPAINTMP_CAPACITY: ${INKYPAINTMP_CAPACITY:-50}
+      INKYPAINTMP_ANNOUNCE: ${INKYPAINTMP_ANNOUNCE:-false}
+      INKYPAINTMP_REGION: ${INKYPAINTMP_REGION:-}
+      INKYPAINTMP_BEHOLDER: ${INKYPAINTMP_BEHOLDER:-}
+      INKYPAINTMP_DOMAIN: ${INKYPAINTMP_DOMAIN:-}
+      INKYPAINTMP_ENDPOINT: ${INKYPAINTMP_ENDPOINT:-}
+      INKYPAINTMP_IDENTITY: ${INKYPAINTMP_IDENTITY:-}
+      INKYPAINTMP_SEAT_BIND: ${INKYPAINTMP_SEAT_BIND:-}
+      INKYPAINTMP_TURN_PORT: ${INKYPAINTMP_TURN_PORT:-3478}
+
+  # HTTPS for the seat API, which the mod needs: the profile `https`, with INKYPAINTMP_DOMAIN set. Leave it out behind a proxy of your own.
+  https:
+    image: caddy:2
+    profiles: ["https"]
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      INKYPAINTMP_DOMAIN: ${INKYPAINTMP_DOMAIN:-}
+    volumes:
+      - ./deploy/docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - server
+
+volumes:
+  inkypaintmp-data:
+  caddy-data:

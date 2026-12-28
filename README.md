@@ -1,12 +1,90 @@
 # InkypaintMP
 
-The online mod for Inkypaint, and its server. Early work: nothing here can be played yet.
+Online play for [Inkypaint](https://github.com/anarqz/Inkypaint), through the game's own menus: the plaza, the lobby and
+private battles, with your Infinity account and your Infinity friends. This repository has the mod, the server, and the code of
+a patch for the Nintendo Switch that isn't finished yet. Part of [InfinityMP](https://github.com/InfinityMP).
 
-- `rust/` is the server: the game's rules on [npln-protocol](https://github.com/anarqz/npln-protocol), beside the seat
-  server of NobodyPlaysLonelyNow (`npln/`).
-- `tools/dev/` runs the lobby and the game against each other on one Windows PC.
+**There is no official server.** Somebody has to run one: [you can](#run-a-server), for your friends or for everybody.
 
-InkypaintMP contains no game files and connects to no official service.
+This is a first version. Two players on one PC have met in the lobby and played a whole private battle. Nobody has tried a
+full room of eight yet, two players at home in different places, or the relay for players who can't reach each other directly.
 
-Free software under the GNU AGPL, version 3 or later (`LICENSE`). Built on NobodyPlaysLonelyNow by anarqz,
-https://github.com/InfinityMP/NobodyPlaysLonelyNow, with the additional terms in `npln/ADDITIONAL-TERMS.md`.
+## Play
+
+You need Windows and [this project's version of Inkypaint](https://github.com/anarqz/Inkypaint/releases), set up with update 12.0.1. The usual one can't load this mod yet.
+
+**With the [Infinity Launcher](https://infinitymp.dev)**: install the game there, sign in, choose a server, press Play.
+
+**By hand:**
+
+1. Unpack `InkypaintMP-<version>.zip` from [Releases](https://github.com/anarqz/InkypaintMP/releases) into the `mods` folder of
+   the game's data.
+2. Write `InkypaintMP` into `plugins.txt` beside `mods`. Without that line the mod does not run.
+3. Write `server=https://<the server's address>` into `mod-settings/InkypaintMP.ini`, also beside `mods`.
+4. Sign in to Infinity in the launcher once.
+
+The game says "InkypaintMP: online." when you have a place on the server. Then go to the lobby. Friends on Infinity are friends in
+the game, and see each other's private battles there.
+
+### Known issues
+
+- **A new player's private battles are locked** the first time they come to the lobby. Close the game and start it again: then
+  they are open.
+- Only private battles are tested. The other modes need as many players as the game always asks for, all on the same server.
+- The Shoal (local play) makes Inkypaint crash.
+- A friend whom you add while you play shows up after you start the game again.
+
+## Run a server
+
+On a Linux computer with a public IPv4 address, Docker, and a domain that points to it:
+
+    git clone --recurse-submodules https://github.com/anarqz/InkypaintMP
+    cd InkypaintMP
+    cp .env.example .env      # set INKYPAINTMP_PUBLIC_IP and INKYPAINTMP_DOMAIN
+    docker compose --profile https up -d --build
+
+Players then choose `https://<your domain>`. With `INKYPAINTMP_ANNOUNCE=true` it is in every player's launcher.
+
+These ports have to be open:
+
+| Port | What for |
+|---|---|
+| TCP 80 and 443 | places on the server, over HTTPS |
+| TCP 8905 and 8906 | the lobby |
+| UDP 10025 | finding out how players reach each other |
+| UDP 3478 and 49152 to 49407 | the relay |
+
+Three things to know:
+
+- **HTTPS is needed.** The mod asks for a place over HTTPS only. `INKYPAINTMP_ENDPOINT` in `.env.example` is for a proxy of your
+  own.
+- **Players sign in with Infinity.** A server with accounts of its own does not work with this mod.
+- Battles go from player to player. The server brings the players together, and relays only what can't go directly.
+
+Without Docker, build `rust/` and run `server host --help`. Settings of your own go into `server.local.toml` in the data folder.
+Keep that folder safe: it has the server's keys.
+
+## Build
+
+    git submodule update --init
+    cargo test --manifest-path rust/Cargo.toml
+    cargo build --release --manifest-path rust/Cargo.toml
+    python tools/release/package.py          # dist/InkypaintMP-<version>.zip, on Windows
+
+- `rust/mod/` is the mod, a [plugin](https://github.com/anarqz/Inkypaint/blob/main/dm/pc/PLUGINS.md) of Inkypaint.
+- `rust/rules/` has what this game needs from a server; `rust/server/` is the server. They are built on
+  [npln-protocol](https://github.com/anarqz/npln-protocol) and
+  [NobodyPlaysLonelyNow](https://github.com/InfinityMP/NobodyPlaysLonelyNow).
+- `nx/` is [the unfinished patch for the Switch](nx/README.md).
+- `tools/dev/` starts a whole network on your own PC, with made-up players: `network.ps1`, then `game.ps1` for each of them.
+
+## Rules
+
+- No game data in this repository: code only.
+- Nothing here contacts the official servers of a platform or a game studio.
+- Not affiliated with, endorsed by or connected to the game's platform holder, publisher or developer.
+
+## License
+
+GNU AGPL-3.0-or-later (`LICENSE`), and GPL-3.0-or-later for `nx/`. `NOTICE.md` says where the code comes from. A server that you run
+from this code is under the AGPL: players who use it over the network must be offered its source.

@@ -4,3 +4,6 @@
 [submodule "infinity-sdk"]
 	path = infinity-sdk
 	url = https://github.com/InfinityMP/infinity-sdk
+[submodule "npln-protocol"]
+	path = npln-protocol
+	url = https://github.com/anarqz/npln-protocol

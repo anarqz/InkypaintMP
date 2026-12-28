@@ -1,8 +1,8 @@
-# The InkypaintMP server: the game's rules and InkypaintMP's identity on the NPLN protocol, beside the seat server of
-# NobodyPlaysLonelyNow (../npln, a git submodule).
+# InkypaintMP: the mod, and the server: the game's rules and InkypaintMP's identity on the NPLN protocol (../npln-protocol),
+# beside the seat server of NobodyPlaysLonelyNow (../npln). Both are git submodules.
 [workspace]
 resolver = "2"
-members = ["rules", "server"]
+members = ["mod", "rules", "server"]
 
 [workspace.package]
 version = "0.1.0"   # = VERSION
@@ -17,3 +17,11 @@ ticket = { git = "https://github.com/anarqz/npln-protocol", rev = "6a7b0948b8219
 npln-server = { path = "../npln/rust/server" }
 seat = { path = "../npln/rust/seat" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+# Everybody's npln-protocol is the submodule: it has this game's package, which the revision above does not.
+[patch."https://github.com/anarqz/npln-protocol"]
+product = { path = "../npln-protocol/rust/product" }
+ticket = { path = "../npln-protocol/rust/ticket" }
+lobby = { path = "../npln-protocol/rust/lobby" }
+gateway = { path = "../npln-protocol/rust/gateway" }
+npln = { path = "../npln-protocol/rust/npln" }

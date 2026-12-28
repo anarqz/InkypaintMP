@@ -1,0 +1,72 @@
+# The mod's release, built from source on GitHub's runners.
+#
+# - Pushing the tag v<VERSION> builds InkypaintMP-<version>.zip and SHA256SUMS, and puts them with infinity.json into a DRAFT
+#   release that has this version's entry of CHANGELOG.md as its notes. Publishing it stays a step of its own: a launcher never
+#   sees a draft.
+# - Run it by hand (Actions > Release > Run workflow) to build the same files without a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: '[ "$GITHUB_REF_NAME" = "v$(tr -d "\r\n" < VERSION)" ]'
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: cargo test --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod -p inkypaintmp-rules
+      - run: cargo build --release --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod
+      - run: python -X utf8 tools/release/package.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: InkypaintMP
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: InkypaintMP
+          path: dist
+      - run: cd dist && sha256sum -c SHA256SUMS
+      - name: Notes (this version's CHANGELOG entry)
+        run: |
+          v="$(tr -d '\r\n' < VERSION)"
+          awk -v v="$v" '$1 == "##" { f = ($2 == v); next } f' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no entry for $v (## $v)"; exit 1; }
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp infinity.json dist/
+          if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+            echo "$GITHUB_REF_NAME is published already: its files stay as they are"; exit 1
+          elif gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "InkypaintMP ${GITHUB_REF_NAME#v}" --notes-file notes.md dist/*
+          fi

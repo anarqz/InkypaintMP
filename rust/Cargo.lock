@@ -557,8 +557,8 @@ dependencies = [
 [[package]]
 name = "gateway"
 version = "0.1.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=6a7b0948b82195077e0d5eaca018f10bed2da68a#6a7b0948b82195077e0d5eaca018f10bed2da68a"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "crc32fast",
  "h2",
@@ -978,6 +978,25 @@ dependencies = [
 [[package]]
 name = "infinity"
 version = "0.1.0"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "beholder-client",
+ "beholder-proto",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "hkdf",
+ "libc",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "x25519-dalek",
+]
+
+[[package]]
+name = "infinity"
+version = "0.1.0"
 source = "git+https://github.com/InfinityMP/infinity-sdk?rev=010776530639cff92054ad651bb4f305c12b19a4#010776530639cff92054ad651bb4f305c12b19a4"
 dependencies = [
  "argon2",
@@ -993,6 +1012,19 @@ dependencies = [
  "sha2",
  "ureq",
  "x25519-dalek",
+]
+
+[[package]]
+name = "inkypaintmp-mod"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "infinity 0.1.0",
+ "inkypaintmp-rules",
+ "lobby",
+ "product",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -1096,7 +1128,6 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 [[package]]
 name = "lobby"
 version = "0.1.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=6a7b0948b82195077e0d5eaca018f10bed2da68a#6a7b0948b82195077e0d5eaca018f10bed2da68a"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -1221,7 +1252,6 @@ dependencies = [
 [[package]]
 name = "npln"
 version = "0.2.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=6a7b0948b82195077e0d5eaca018f10bed2da68a#6a7b0948b82195077e0d5eaca018f10bed2da68a"
 dependencies = [
  "gateway",
  "lobby",
@@ -1458,7 +1488,6 @@ dependencies = [
 [[package]]
 name = "product"
 version = "0.2.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=6a7b0948b82195077e0d5eaca018f10bed2da68a#6a7b0948b82195077e0d5eaca018f10bed2da68a"
 
 [[package]]
 name = "pxfm"
@@ -1793,7 +1822,7 @@ dependencies = [
  "config",
  "ed25519-dalek",
  "identity",
- "infinity",
+ "infinity 0.1.0 (git+https://github.com/InfinityMP/infinity-sdk?rev=010776530639cff92054ad651bb4f305c12b19a4)",
  "product",
  "rand 0.8.8",
  "reqwest",
@@ -2087,7 +2116,6 @@ dependencies = [
 [[package]]
 name = "ticket"
 version = "0.1.0"
-source = "git+https://github.com/anarqz/npln-protocol?rev=6a7b0948b82195077e0d5eaca018f10bed2da68a#6a7b0948b82195077e0d5eaca018f10bed2da68a"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

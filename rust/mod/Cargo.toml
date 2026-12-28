@@ -1,0 +1,25 @@
+[package]
+name = "inkypaintmp-mod"
+description = "InkypaintMP: takes Inkypaint online. A plugin the game's runtime loads (its dm/pc/PLUGINS.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# inkypaintmp_mod.dll / libinkypaintmp_mod.so: mods/InkypaintMP/plugin/ of a release.
+name = "inkypaintmp_mod"
+crate-type = ["cdylib"]
+
+[dependencies]
+infinity = { path = "../../infinity-sdk/crates/infinity" }
+base64 = "0.22"
+serde_json = "1"
+uuid = { version = "1", features = ["v5"] }
+
+[dev-dependencies]
+# The mod and the server must make the same account id of a name.
+inkypaintmp-rules = { path = "../rules" }
+lobby.workspace = true
+product.workspace = true
+# tools/dev only: made-up accounts.
+infinity = { path = "../../infinity-sdk/crates/infinity", features = ["dev"] }
