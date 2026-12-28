@@ -34,7 +34,7 @@ def main() -> None:
         "format": 1,
         "name": "Splatoon 3",
         "about": "InkypaintMP takes Inkypaint online: the plaza, the lobby and private battles with your friends on Infinity, "
-                 "on servers that players run themselves.",
+                 "on the official server or on one that you run yourself.",
         "stage": "beta",
         "channel": "fork",
         "accent": "#e6ff3c",
