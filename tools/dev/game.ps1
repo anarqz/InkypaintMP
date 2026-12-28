@@ -22,7 +22,7 @@ $env:DM_NICK = $Name
 # Set in every case: without it the runtime would look for another network's server.
 $env:DM_GRID0_SERVER = "127.0.0.1:8905"
 $env:DM_GRID0_CA_FILE = "$Data\keys\lobby-cert.pem"
-$env:DM_PC_NET_TRACE = "1"
+# Not DM_PC_NET_TRACE=1: on Windows its log line clears the "in progress" of a connect, and the game takes it for a failure.
 $env:DM_GRID0_PIA_TRACE = "1"
 New-Item -ItemType Directory -Force $env:DM_SAVE | Out-Null
 $run = @("$Work\pc\linked", "--boot", "$Work\profile\0100C2500FC20000\game.tsv")
