@@ -23,6 +23,9 @@ You need Windows and [this project's version of Inkypaint](https://github.com/an
 3. Write `server=https://inkypaintmp.anarqz.dev`, or another server's address, into `mod-settings/inkypaintmp.ini`, also beside `mods`.
 4. Sign in to Infinity in the launcher once.
 
+**In the game**, Shift+Tab (or Home on a controller) opens Inkypaint's overlay. **For the controls and more settings**, open
+Inkypaint's own launcher from the arrow beside Play. Play itself goes straight into the game, with the same settings.
+
 The game says "InkypaintMP: online." when you have a place on the server. Then go to the lobby. Friends on Infinity are friends in
 the game, and see each other's private battles there.
 

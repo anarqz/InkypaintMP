@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.1
+
+- **Inkypaint's in-game overlay works.** Press Shift+Tab, or Home on a controller: the frame rate display, the logs, the launcher,
+  and a button that closes the game.
+- **Open Inkypaint's own launcher** from the arrow beside Play in the Infinity Launcher, for the controls, the graphics and the
+  rest of its settings. Play still goes straight into the game, with what you set there.
+- **There is an official server**, "Infinity Official" in the launcher.
+- This version comes with a new Inkypaint, 0.4.1-infinity.2. A game that is set up already does not have to be built again.
+
 ## 0.1.0
 
 The first version, for Windows.

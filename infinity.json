@@ -8,22 +8,34 @@
   "tile_seed": "#5",
   "credits": "LinkSol Network and the contributors of Inkypaint",
   "repo": "anarqz/Inkypaint",
-  "version": "0.4.1-infinity.1",
+  "version": "0.4.1-infinity.2",
   "version_file": "VERSION",
   "disk_bytes": 32212254720,
   "memory_bytes": 17179869184,
   "setup_minutes": 60,
+  "update_rebuilds": false,
   "packages": {
     "windows-x64": [
       {
         "repo": "anarqz/Inkypaint",
-        "tag": "v0.4.1-infinity.1",
-        "name": "Inkypaint-0.4.1-infinity.1-Windows-x64.zip",
-        "size": 249181556,
-        "sha256": "ea988661d35ace71e54843574f7ea3ad9dca541a972fdb88ce423de91f918969",
+        "tag": "v0.4.1-infinity.2",
+        "name": "Inkypaint-0.4.1-infinity.2-Windows-x64.zip",
+        "size": 320692759,
+        "sha256": "bd4f8c22afd6e6c1c5a97b85cdd72fa3359453a75f3e502b093fbac4eecd65d7",
         "strip": "Inkypaint/",
         "avx2": true
       }
+    ]
+  },
+  "front_end": {
+    "program": [
+      "inkypaint.exe"
+    ],
+    "args": [
+      "--library",
+      "{data}",
+      "--allow-mod",
+      "inkypaintmp"
     ]
   },
   "recomp": {

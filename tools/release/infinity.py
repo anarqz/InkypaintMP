@@ -46,12 +46,15 @@ def main() -> None:
         "disk_bytes": 30 << 30,
         "memory_bytes": 16 << 30,
         "setup_minutes": 60,
+        "update_rebuilds": False,  # the game as it was built keeps working with a new launcher and new scripts
         "packages": {
             "windows-x64": [{
                 "repo": "anarqz/Inkypaint", "tag": a.tag, "name": a.zip.name, "size": a.zip.stat().st_size, "sha256": digest,
                 "strip": TOP, "avx2": True,
             }],
         },
+        # "Open Inkypaint", behind the arrow beside Play: its own launcher, on the same folder and settings file.
+        "front_end": {"program": ["inkypaint.exe"], "args": ["--library", "{data}", "--allow-mod", "inkypaintmp"]},
         "recomp": recomp,
         "mod": {
             "id": "inkypaintmp",
