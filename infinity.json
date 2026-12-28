@@ -1,0 +1,329 @@
+{
+  "format": 1,
+  "name": "Splatoon 3",
+  "about": "InkypaintMP takes Inkypaint online: the plaza, the lobby and private battles with your friends on Infinity, on servers that players run themselves.",
+  "stage": "beta",
+  "channel": "fork",
+  "accent": "#e6ff3c",
+  "tile_seed": "#5",
+  "credits": "LinkSol Network and the contributors of Inkypaint",
+  "repo": "anarqz/Inkypaint",
+  "version": "0.4.1-infinity.1",
+  "version_file": "VERSION",
+  "disk_bytes": 32212254720,
+  "memory_bytes": 17179869184,
+  "setup_minutes": 60,
+  "packages": {
+    "windows-x64": [
+      {
+        "repo": "anarqz/Inkypaint",
+        "tag": "v0.4.1-infinity.1",
+        "name": "Inkypaint-0.4.1-infinity.1-Windows-x64.zip",
+        "size": 249181556,
+        "sha256": "ea988661d35ace71e54843574f7ea3ad9dca541a972fdb88ce423de91f918969",
+        "strip": "Inkypaint/",
+        "avx2": true
+      }
+    ]
+  },
+  "recomp": {
+    "format": 1,
+    "name": "Inkypaint",
+    "inputs": [
+      {
+        "id": "game",
+        "label": "Splatoon 3 (base game, NSP or XCI)",
+        "role": "game",
+        "formats": [
+          {
+            "type": "file",
+            "extensions": [
+              "nsp",
+              "xci"
+            ],
+            "requires": [
+              "prod_keys"
+            ]
+          }
+        ],
+        "check": {
+          "ids": [
+            "0100C2500FC20000"
+          ]
+        }
+      },
+      {
+        "id": "update",
+        "label": "Update 12.0.1 (NSP)",
+        "role": "update",
+        "formats": [
+          {
+            "type": "file",
+            "extensions": [
+              "nsp"
+            ],
+            "requires": [
+              "prod_keys"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "prod_keys",
+        "label": "prod.keys from your console",
+        "role": "key",
+        "formats": [
+          {
+            "type": "file",
+            "extensions": [
+              "keys"
+            ]
+          }
+        ]
+      }
+    ],
+    "prepare": {
+      "program": [
+        "toolchain/bin/python.exe"
+      ],
+      "args": [
+        "-I",
+        "{install}/nxnative/scripts/launcher_cli.py",
+        "setup",
+        "--data",
+        "{data}",
+        "--game={input:game}",
+        "--update={input:update}",
+        "--keys={input:prod_keys}"
+      ],
+      "label": "Unpack your game and build it for this PC",
+      "done": [
+        "{data}/setup-complete",
+        "{data}/work/extract/RomFS.img",
+        "{data}/work/pc/build/aot/inkypaint-aot-run.exe"
+      ],
+      "keeps_copy": true
+    },
+    "start": {
+      "program": [
+        "toolchain/bin/python.exe"
+      ],
+      "args": [
+        "-I",
+        "{install}/nxnative/scripts/launcher_cli.py",
+        "play",
+        "--data",
+        "{data}"
+      ]
+    },
+    "config": [
+      {
+        "id": "main",
+        "format": "ini",
+        "file": [
+          {
+            "path": "{data}/inkypaint.ini"
+          }
+        ],
+        "new": {
+          "tv_resolution": "1080p",
+          "fullscreen": "0",
+          "fps_limit": "60",
+          "vsync": "1"
+        }
+      }
+    ],
+    "settings": [
+      {
+        "id": "tv_resolution",
+        "label": "Resolution",
+        "group": "Display",
+        "defaults": {
+          "tv_resolution": "1080p"
+        },
+        "choices": [
+          {
+            "label": "720p",
+            "set": {
+              "tv_resolution": "720p"
+            }
+          },
+          {
+            "label": "1080p",
+            "set": {
+              "tv_resolution": "1080p"
+            }
+          },
+          {
+            "label": "1440p",
+            "set": {
+              "tv_resolution": "1440p"
+            }
+          },
+          {
+            "label": "2160p",
+            "set": {
+              "tv_resolution": "2160p"
+            }
+          }
+        ]
+      },
+      {
+        "id": "fullscreen",
+        "label": "Fullscreen",
+        "group": "Display",
+        "defaults": {
+          "fullscreen": "0"
+        },
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "fullscreen": "0"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "fullscreen": "1"
+            }
+          }
+        ]
+      },
+      {
+        "id": "vsync",
+        "label": "VSync",
+        "group": "Display",
+        "defaults": {
+          "vsync": "1"
+        },
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "vsync": "0"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "vsync": "1"
+            }
+          }
+        ]
+      },
+      {
+        "id": "shadows",
+        "label": "Shadows",
+        "group": "Graphics",
+        "defaults": {
+          "shadows": "1"
+        },
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "shadows": "0"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "shadows": "1"
+            }
+          }
+        ]
+      },
+      {
+        "id": "bloom",
+        "label": "Bloom",
+        "group": "Graphics",
+        "defaults": {
+          "bloom": "1"
+        },
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "bloom": "0"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "bloom": "1"
+            }
+          }
+        ]
+      },
+      {
+        "id": "anti_aliasing",
+        "label": "Anti-aliasing",
+        "group": "Graphics",
+        "defaults": {
+          "anti_aliasing": "1"
+        },
+        "choices": [
+          {
+            "label": "Off",
+            "set": {
+              "anti_aliasing": "0"
+            }
+          },
+          {
+            "label": "On",
+            "set": {
+              "anti_aliasing": "1"
+            }
+          }
+        ]
+      }
+    ],
+    "saves": [
+      "{data}/save"
+    ],
+    "folders": {
+      "saves": [
+        {
+          "path": "{data}/save"
+        }
+      ],
+      "mods": [
+        {
+          "path": "{data}/mods"
+        }
+      ],
+      "logs": [
+        {
+          "path": "{data}/logs"
+        }
+      ]
+    },
+    "system": {
+      "windows": {
+        "version": "10",
+        "graphics": {
+          "vulkan": "1.1"
+        }
+      }
+    }
+  },
+  "mod": {
+    "id": "inkypaintmp",
+    "name": "InkypaintMP",
+    "repo": "anarqz/InkypaintMP",
+    "mods_dir": "{data}/mods",
+    "launch_args": [
+      "--plugin",
+      "inkypaintmp"
+    ],
+    "needs_rebuild": false,
+    "online": {
+      "settings": "{data}/mod-settings/inkypaintmp.ini",
+      "server_key": "server",
+      "identity_key": "",
+      "beholder_key": "",
+      "name_key": ""
+    }
+  }
+}

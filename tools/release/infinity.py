@@ -54,13 +54,13 @@ def main() -> None:
         },
         "recomp": recomp,
         "mod": {
-            "id": "InkypaintMP",
+            "id": "inkypaintmp",
             "name": "InkypaintMP",
             "repo": "anarqz/InkypaintMP",
             "mods_dir": "{data}/mods",
-            "launch_args": ["--plugin", "InkypaintMP"],
+            "launch_args": ["--plugin", "inkypaintmp"],
             "needs_rebuild": False,
-            "online": {"settings": "{data}/mod-settings/InkypaintMP.ini", "server_key": "server", "identity_key": "",
+            "online": {"settings": "{data}/mod-settings/inkypaintmp.ini", "server_key": "server", "identity_key": "",
                        "beholder_key": "", "name_key": ""},
         },
     }

@@ -18,7 +18,9 @@ import sys
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-MOD = "InkypaintMP"
+NAME = "InkypaintMP"
+# The mod's folder: what the launcher, plugins.txt and the settings file call it.
+MOD = "inkypaintmp"
 TARGET = "x86_64-pc-windows-msvc"
 LICENCE = re.compile(r"^(LICEN[CS]E|COPYING|COPYRIGHT|UNLICENSE|NOTICE)", re.I)
 
@@ -61,7 +63,7 @@ def main() -> None:
         sys.exit(f"rust/Cargo.toml has another version than VERSION, {version}")
     library = ROOT / "rust/target/release/inkypaintmp_mod.dll"
     files = {
-        "mod.json": (json.dumps({"id": MOD, "name": MOD, "version": version}) + "\n").encode(),
+        "mod.json": (json.dumps({"id": MOD, "name": NAME, "version": version}) + "\n").encode(),
         "plugin/inkypaintmp_mod.dll": library.read_bytes(),
         "LICENSE.txt": (ROOT / "LICENSE").read_bytes(),
         "NOTICE.md": (ROOT / "NOTICE.md").read_bytes(),
@@ -69,7 +71,7 @@ def main() -> None:
     }
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
-    target = dist / f"{MOD}-{version}.zip"
+    target = dist / f"{NAME}-{version}.zip"
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for name, data in files.items():
             info = zipfile.ZipInfo(f"{MOD}/{name}", (2026, 1, 1, 0, 0, 0))

@@ -19,8 +19,8 @@ You need Windows and [this project's version of Inkypaint](https://github.com/an
 
 1. Unpack `InkypaintMP-<version>.zip` from [Releases](https://github.com/anarqz/InkypaintMP/releases) into the `mods` folder of
    the game's data.
-2. Write `InkypaintMP` into `plugins.txt` beside `mods`. Without that line the mod does not run.
-3. Write `server=https://<the server's address>` into `mod-settings/InkypaintMP.ini`, also beside `mods`.
+2. Write `inkypaintmp` into `plugins.txt` beside `mods`. Without that line the mod does not run.
+3. Write `server=https://<the server's address>` into `mod-settings/inkypaintmp.ini`, also beside `mods`.
 4. Sign in to Infinity in the launcher once.
 
 The game says "InkypaintMP: online." when you have a place on the server. Then go to the lobby. Friends on Infinity are friends in

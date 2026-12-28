@@ -61,14 +61,14 @@ try {
     if ($Mod) {
         if (-not $Pin) { throw "-Mod needs -Pin: the account of tools/dev/network.ps1" }
         $data_ = Join-Path $Root "scratch/dev/mod-$Name"
-        $plugin = "$data_\mods\InkypaintMP\plugin"
+        $plugin = "$data_\mods\inkypaintmp\plugin"
         New-Item -ItemType Directory -Force $plugin, "$data_\mod-settings" | Out-Null
         Copy-Item "$Root\rust\target\release\inkypaintmp_mod.dll" $plugin -Force
-        Set-Content "$data_\mod-settings\InkypaintMP.ini" "server=http://127.0.0.1:7970"
+        Set-Content "$data_\mod-settings\inkypaintmp.ini" "server=http://127.0.0.1:7970"
         & "$Root\rust\target\release\examples\dev_account.exe" "$data_\accounts" "http://127.0.0.1:7971" $Name $Pin
         if ($LASTEXITCODE) { throw "dev_account failed" }
         $env:DM_MODS_DIR = "$data_\mods"
-        $env:DM_PLUGINS = "InkypaintMP"
+        $env:DM_PLUGINS = "inkypaintmp"
         $env:INFINITY_ACCOUNTS_DIR = "$data_\accounts"
         $env:INFINITY_IDENTITY = "http://127.0.0.1:7971"
         $env:INFINITY_BEHOLDER = "http://127.0.0.1:7972"
