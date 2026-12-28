@@ -8,3 +8,6 @@ __pycache__/
 native/build/
 rust/target/
 /dist/
+# What the mod writes when a game runs from here.
+/infinity.key
+/news/
