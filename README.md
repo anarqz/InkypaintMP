@@ -4,7 +4,7 @@ Online play for [Inkypaint](https://github.com/anarqz/Inkypaint), through the ga
 private battles, with your Infinity account and your Infinity friends. This repository has the mod, the server, and the code of
 a patch for the Nintendo Switch that isn't finished yet. Part of [InfinityMP](https://github.com/InfinityMP).
 
-**There is no official server.** Somebody has to run one: [you can](#run-a-server), for your friends or for everybody.
+**There is an official server**, "Infinity Official" in the launcher: `https://inkypaintmp.anarqz.dev`, in São Paulo, with 50 places. [You can run one too](#run-a-server), for your friends or for everybody.
 
 This is a first version. Two players on one PC have met in the lobby and played a whole private battle. Nobody has tried a
 full room of eight yet, two players at home in different places, or the relay for players who can't reach each other directly.
@@ -20,7 +20,7 @@ You need Windows and [this project's version of Inkypaint](https://github.com/an
 1. Unpack `InkypaintMP-<version>.zip` from [Releases](https://github.com/anarqz/InkypaintMP/releases) into the `mods` folder of
    the game's data.
 2. Write `inkypaintmp` into `plugins.txt` beside `mods`. Without that line the mod does not run.
-3. Write `server=https://<the server's address>` into `mod-settings/inkypaintmp.ini`, also beside `mods`.
+3. Write `server=https://inkypaintmp.anarqz.dev`, or another server's address, into `mod-settings/inkypaintmp.ini`, also beside `mods`.
 4. Sign in to Infinity in the launcher once.
 
 The game says "InkypaintMP: online." when you have a place on the server. Then go to the lobby. Friends on Infinity are friends in
@@ -62,7 +62,8 @@ Three things to know:
 - Battles go from player to player. The server brings the players together, and relays only what can't go directly.
 
 Without Docker, build `rust/` and run `server host --help`. Settings of your own go into `server.local.toml` in the data folder.
-Keep that folder safe: it has the server's keys.
+Keep that folder safe: it has the server's keys. The players' saves go into `saves` in the folder where the server runs;
+`INKYPAINTMP_SAVES` names another one, which a service that may not write there needs.
 
 ## Build
 
