@@ -17,7 +17,7 @@ the runtime's own scripted buttons and saved frames (DM_PC_INPUT_SCRIPT, DM_PC_D
 
 Each name has a save of its own in <work>/saves. The log is scratch/dev/game-<name>.log.
 #>
-param([Parameter(Mandatory)][string]$Work, [ValidatePattern('^[A-Za-z0-9_-]{1,10}$')][string]$Name = "ann", [string]$Pin, [switch]$Offline, [switch]$Mod, [string]$Script, [string]$Frames, [int]$StopFrame)
+param([Parameter(Mandatory)][string]$Work, [ValidatePattern('^[A-Za-z0-9_-]{1,16}$')][string]$Name = "ann", [string]$Pin, [switch]$Offline, [switch]$Mod, [string]$Script, [string]$Frames, [int]$StopFrame)
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path "$PSScriptRoot/../..").Path
 $Work = (Resolve-Path $Work).Path
@@ -75,7 +75,7 @@ try {
         # Nothing answers there: what goes online goes by the mod.
         $env:DM_GRID0_SERVER = "127.0.0.1:9"
         $env:DM_GRID0_CA_FILE = ""
-        $env:DM_NICK = ""
+        $env:DM_NICK = "Player" # as the launcher says it: the mod must win
         $env:INKYPAINT_GRID0_STDIN = ""
         & $exe @run *> $log
     } elseif ($Offline) {

@@ -6,9 +6,12 @@
 //! Every `GameRules` method has the answer of a game with no rules of its own. Add a method only when the game's
 //! traffic shows it needs one, with a test.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use lobby::value::{Fields, Value};
 use lobby::rules::MatchGroup;
-use lobby::{code, toyohr, GameRules, SessionRules};
+use lobby::{code, toyohr, users, GameRules, SessionRules};
 
 mod records;
 mod referee;
@@ -42,6 +45,9 @@ const USER_ID_LEN: usize = 31;
 /// job, the mode within a config.
 const MEET: [&str; 9] =
     ["match_hash", "x_rank_region", "fest_id", "tournament_id", "game_mode", "game_rule", "fest_region", "shift_id", "league_part_id"];
+
+/// A member's own document in a session, `docs/SessionInfo/<user>`: its `name` is what the others read there.
+const SESSION_INFO: &str = "/SessionInfo/";
 
 /// A mode's config, without the collection it is in.
 fn config(mode: &str) -> &str {
@@ -89,6 +95,14 @@ fn kind(mode: &str) -> &'static str {
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
     saves: saves::Saves,
+    /// The account's name of every player who asked something, by user id.
+    names: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl Rules {
+    fn names(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl GameRules for Rules {
@@ -104,7 +118,13 @@ impl GameRules for Rules {
         true
     }
 
-    fn call(&self, path: &str, user: &str, _name: Option<&str>, body: &[u8], now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
+    fn call(&self, path: &str, user: &str, name: Option<&str>, body: &[u8], now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
+        if let Some(name) = name {
+            let mut names = self.names();
+            if names.get(user).is_none_or(|n| n != name) {
+                names.insert(user.to_owned(), name.to_owned());
+            }
+        }
         match path {
             // None. An empty OK makes the game abort.
             toyohr::GET_VIOLATION => Some(Err((code::NOT_FOUND, "no violation".into()))),
@@ -114,7 +134,7 @@ impl GameRules for Rules {
             toyohr::GET_DOCUMENT => Some(self.saves.document(user, body, now as u64)),
             toyohr::INITIALIZE_ATTRIBUTES => Some(self.saves.first_record(user, body)),
             toyohr::CREATE_FEST_POWER => Some(fest_power(user, body, now as u64)),
-            _ => schedule::answer(TENANT, path, body, now).map(Ok).or_else(|| self.saves.answer(TENANT, path, user, body, now)),
+            _ => schedule::answer(TENANT, path, body, now).map(Ok).or_else(|| self.saves.answer(TENANT, path, user, name, body, now)),
         }
     }
 
@@ -183,6 +203,18 @@ impl GameRules for Rules {
 
     fn may_write(&self, name: &str, writer: &str, ussid: u32) -> bool {
         referee::may_write(name, writer, ussid)
+    }
+
+    /// The account's name, whatever the game wrote. Not [`GameRules::name_field`]: that takes any other name for a claim
+    /// to be somebody else and sends the player away, and a game that has not read its save again since the server
+    /// started, or whose player typed a name, is honest.
+    fn rewrite_fields(&self, _mode: &str, name: &str, writer: &str, _ussid: u32, fields: &mut Fields) {
+        let own = name.split_once(SESSION_INFO).is_some_and(|(_, whose)| users::same_user(whose, writer));
+        if own && fields.contains("name") {
+            if let Some(name) = self.names().get(users::tail(writer)) {
+                fields.set("name", Value::str(name));
+            }
+        }
     }
 
     // The game's flow is still being learned.
@@ -295,6 +327,25 @@ mod tests {
     }
 
     #[test]
+    fn others_read_the_accounts_name_in_a_session() {
+        let rules = Rules::default();
+        let (ana, bia) = ("9f3cac10-3fba-5e84-a27a-7dcd23d", "7f891319-729a-51bc-b298-ca8a2af");
+        rules.call(toyohr::GET_VIOLATION, ana, Some("Ana_1"), &[], 1.0);
+        let after = |document: &str, writer: &str| {
+            let mut fields = Fields::new().with("name", Value::str("Player")).with("done_match_step", Value::Int(1));
+            rules.rewrite_fields("private_match_config", document, writer, 1, &mut fields);
+            fields.get("name").cloned()
+        };
+        let info = |user: &str| format!("docs/SessionInfo/{user}");
+        assert_eq!(after(&info(ana), ana), Some(Value::str("Ana_1")));
+        assert_eq!(after(&info(ana), bia), Some(Value::str("Player")), "not the writer's own");
+        assert_eq!(after("docs/Other/x", ana), Some(Value::str("Player")));
+        let mut none = Fields::new();
+        rules.rewrite_fields("private_match_config", &info(ana), ana, 1, &mut none);
+        assert_eq!(none, Fields::new());
+    }
+
+    #[test]
     fn a_room_is_shut_by_its_settings_only() {
         let rules = Rules::default();
         let open = |f: Fields| rules.room_open("private_match_config", &f);
@@ -306,7 +357,7 @@ mod tests {
     #[test]
     fn the_way_into_the_lobby_is_answered() {
         let dir = saves::tests::Folder::new("way");
-        let rules = Rules { saves: saves::Saves::at(dir.0.clone()) };
+        let rules = Rules { saves: saves::Saves::at(dir.0.clone()), ..Rules::default() };
         let id = rules.user_id(TENANT, "9f3cac10-3fba-5e84-a27a-7dcd23d9966e");
         assert_eq!(id.len(), 31);
         assert!(lobby::users::is_user_id(&id));
