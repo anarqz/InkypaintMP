@@ -9,3 +9,6 @@ license.workspace = true
 product.workspace = true
 lobby.workspace = true
 tracing = "0.1"
+
+[dev-dependencies]
+lobby = { workspace = true, features = ["testkit"] }

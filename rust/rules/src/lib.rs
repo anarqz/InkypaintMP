@@ -55,6 +55,20 @@ fn for_friends(mode: &str) -> bool {
     mode.starts_with("join_room_") || matches!(mode, "private_match_config" | "coop_private_config")
 }
 
+/// What a session of `mode` is called in the list of live lobbies, which Infinity's site and launcher show. Anybody can
+/// come to a `battle` or a `job`. `party` is a group of friends in the lobby, and the `private` ones are theirs too:
+/// nobody may be told that one of those opened.
+fn kind(mode: &str) -> &'static str {
+    match config(mode) {
+        "private_match_config" => "private-battle",
+        "coop_private_config" => "private-job",
+        "minigame_config" => "minigame",
+        m if m.starts_with("join_room_") => "party",
+        m if m.starts_with("coop_") => "job",
+        _ => "battle",
+    }
+}
+
 /// The game's rules: what it needs to sign in, to open its lobby and to play.
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
@@ -140,7 +154,11 @@ impl GameRules for Rules {
     }
 
     fn lobby_kind(&self, mode: &str) -> &'static str {
-        if config(mode).starts_with("coop_") { "job" } else { "battle" }
+        kind(mode)
+    }
+
+    fn room_kind(&self, mode: &str, _attributes: &Fields) -> &'static str {
+        kind(mode)
     }
 
     fn session(&self, lobby: &str, mode: &str, _build: Option<&'static str>) -> Box<dyn SessionRules> {
@@ -222,6 +240,28 @@ mod tests {
             assert!(!rules.side_session(mode), "{mode}");
         }
         assert!(rules.side_session("regular_match_config") && rules.dual_sessions("regular_match_config"));
+    }
+
+    /// The first who searches is in the list at once, waiting for others: that is what Infinity tells players of.
+    #[test]
+    fn the_list_tells_open_battles_from_friends_rooms() {
+        use lobby::testkit::{create_room, search, seat_ticket, sign_in, World};
+        let w = World::with_rules(lobby::CoreConfig::default(), lobby::Policy::default(), std::sync::Arc::new(Rules::default()));
+        let [mut ana, bia, cid, dora] = ["Ana", "Bia", "Cid", "Dora"].map(|n| sign_in(&w, &seat_ticket(n, &format!("s-{n}"))));
+        search(&w, &mut ana, "regular_match_config");
+        w.advance(1.0);
+        create_room(&w, &bia, "private_match_config");
+        w.advance(1.0);
+        create_room(&w, &cid, "join_room_4_no_referee_config");
+        w.advance(1.0);
+        create_room(&w, &dora, "coop_private_config");
+        let list = w.core.listing();
+        let seen: Vec<_> = list.lobbies.iter().map(|l| (l.kind, l.state.as_str(), l.capacity, l.members.len())).collect();
+        assert_eq!(seen, [("battle", "gathering", 8, 1), ("private-battle", "open", 10, 1), ("party", "open", 4, 1), ("private-job", "open", 4, 1)]);
+        assert!(list.searching.is_empty(), "who searches is in the lobby that waits");
+        // The counts on the server's public status, by the game's own words.
+        assert_eq!(w.core.counts().into_keys().collect::<Vec<_>>(),
+                   ["coop_private_config", "join_room_4_no_referee_config", "private_match_config", "regular_match_config"]);
     }
 
     #[test]
