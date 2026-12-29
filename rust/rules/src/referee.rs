@@ -5,7 +5,9 @@
 //!
 //! - Once its players are ready, each console asks with `@@RefereeRequest/<match>`. The answer is one document for all,
 //!   `@@RefereeResult/<match>`, at status -1 (accepted): what the match is, and who is on which team.
-//! - A console that saw it writes `@@Profile/<match>/User/<player>`; the status goes to 0 and the match begins.
+//! - A console that saw it writes `@@Profile/<match>/User/<player>`; the status goes to 0 and the match begins. A console
+//!   takes status 0 only after its own profile. One that came before it is lost on it, and it gives up half a minute
+//!   later. So each profile is answered, not only the first: players far away write theirs later than the others.
 //! - At its end each writes `@@RefereeReport/<match>/User/<player>`, and only then takes a result: one that came before
 //!   its own report is lost on it, and it gives up 30 s later. So the match ends (status 1, with the first report's
 //!   results) once every player reported, or [`REPORTS_SECS`] after the first. A later report gets the same answer again.
@@ -163,7 +165,7 @@ impl Referee {
     }
 
     fn begin(&mut self, of: &str, now: f64) -> Vec<Document> {
-        match self.matches.get_mut(of).filter(|m| m.status == ACCEPTED && m.first_report.is_none()) {
+        match self.matches.get_mut(of).filter(|m| m.status != OVER && m.first_report.is_none()) {
             Some(m) => {
                 m.status = PLAYING;
                 vec![m.document(now)]
@@ -273,7 +275,8 @@ mod tests {
         assert!(r.on_member_write(B, &format!("docs/@@RefereeRequest/{OF}"), &request, &members(), 100.1).is_empty());
         let begun = r.on_member_write(A, &format!("docs/@@Profile/{OF}/User/{A}"), &Fields::new(), &members(), 101.0);
         assert_eq!(begun.iter().map(status).collect::<Vec<_>>(), [PLAYING]);
-        assert!(r.on_member_write(B, &format!("docs/@@Profile/{OF}/User/{B}"), &Fields::new(), &members(), 101.1).is_empty());
+        let again = r.on_member_write(B, &format!("docs/@@Profile/{OF}/User/{B}"), &Fields::new(), &members(), 101.1);
+        assert_eq!(again.iter().map(status).collect::<Vec<_>>(), [PLAYING]);
 
         // The end keeps what the match was, and nothing changes it.
         let report = Fields::new().with("team_result", Value::str("team1")).with("status", Value::Int(7));
@@ -289,6 +292,41 @@ mod tests {
             assert!(r.on_member_write(A, &format!("docs/@@{late}/{OF}/User/{A}"), &report, &members(), 281.0).is_empty());
         }
         assert!(r.on_member_write(A, &format!("docs/@@RefereeRequest/{OF}"), &request, &members(), 282.0).is_empty());
+    }
+
+    /// A battle on 2026-12-29 between players at 20 and 300 ms from the server: the slow one's console heard that the match
+    /// had begun before it wrote its own profile, and gave up.
+    #[test]
+    fn a_match_begins_for_slow_players_too() {
+        /// What the game does with the status of a match.
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Console {
+            Asked,
+            Accepted,
+            WroteProfile,
+            Begun,
+        }
+        let hear = |c: Console, status: i64| match (c, status) {
+            (Console::Asked, ACCEPTED) => Console::Accepted,
+            (Console::WroteProfile, PLAYING) => Console::Begun,
+            _ => c, // (anything else is lost on it)
+        };
+        let users: Vec<(u32, String)> = (1..=8).map(|n| (n, format!("user-{n}"))).collect();
+        let mut consoles = [Console::Asked; 8];
+        let mut r = Referee::new(SESSION, "private_match_config");
+        let say = |r: &mut Referee, consoles: &mut [Console; 8], who: usize, name: &str, at: f64| {
+            for d in r.on_member_write(&users[who].1, name, &Fields::new(), &users, at) {
+                consoles.iter_mut().for_each(|c| *c = hear(*c, status(&d)));
+            }
+        };
+        say(&mut r, &mut consoles, 0, "docs/@@RefereeRequest/m", 0.0);
+        assert_eq!(consoles, [Console::Accepted; 8]);
+        // Each hears of the others' profiles before its own is written.
+        for who in 0..8 {
+            consoles[who] = Console::WroteProfile;
+            say(&mut r, &mut consoles, who, &format!("docs/@@Profile/m/User/user-{}", who + 1), who as f64 / 3.0);
+        }
+        assert_eq!(consoles, [Console::Begun; 8]);
     }
 
     #[test]
