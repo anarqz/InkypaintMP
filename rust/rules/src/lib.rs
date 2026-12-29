@@ -55,17 +55,33 @@ fn for_friends(mode: &str) -> bool {
     mode.starts_with("join_room_") || matches!(mode, "private_match_config" | "coop_private_config")
 }
 
-/// What a session of `mode` is called in the list of live lobbies, which Infinity's site and launcher show. Anybody can
-/// come to a `battle` or a `job`. `party` is a group of friends in the lobby, and the `private` ones are theirs too:
-/// nobody may be told that one of those opened.
+/// The modes that anybody can join, by the game's names for them.
+const OPEN_BATTLES: [&str; 10] = [
+    "regular_match_config",
+    "bankara_match_open_oneshot_config",
+    "bankara_match_challenge_oneshot_config",
+    "x_match_lower_oneshot_config",
+    "x_match_upper_oneshot_config",
+    "fest_match_regular_normal_config",
+    "fest_match_challenge_oneshot_config",
+    "fest_match_tricolor_oneshot_config",
+    "league_match_normal_oneshot_config",
+    "league_match_ignore_weapon_type_oneshot_config",
+];
+const OPEN_JOBS: [&str; 2] = ["coop_regular_config", "coop_bigrun_config"];
+
+/// What a session of `mode` is called in the list of live lobbies. Infinity's site and launcher show a `battle` or a
+/// `job` with its players' names, so only modes that anybody can join are called that. `party` is a group of friends in
+/// the lobby, and the `private` ones are theirs too. A mode we can't say that of is `closed`.
 fn kind(mode: &str) -> &'static str {
     match config(mode) {
         "private_match_config" => "private-battle",
         "coop_private_config" => "private-job",
         "minigame_config" => "minigame",
         m if m.starts_with("join_room_") => "party",
-        m if m.starts_with("coop_") => "job",
-        _ => "battle",
+        m if OPEN_BATTLES.contains(&m) => "battle",
+        m if OPEN_JOBS.contains(&m) => "job",
+        _ => "closed",
     }
 }
 
@@ -262,6 +278,20 @@ mod tests {
         // The counts on the server's public status, by the game's own words.
         assert_eq!(w.core.counts().into_keys().collect::<Vec<_>>(),
                    ["coop_private_config", "join_room_4_no_referee_config", "private_match_config", "regular_match_config"]);
+    }
+
+    /// Players' names are shown for a `battle` and a `job`: no mode gets there by default.
+    #[test]
+    fn only_modes_known_to_be_open_are_listed_as_open() {
+        let of = |mode: &str| kind(&format!("tenants/current/matchmakingConfigs/{mode}"));
+        assert!(OPEN_BATTLES.iter().all(|m| of(m) == "battle") && OPEN_JOBS.iter().all(|m| of(m) == "job"));
+        for mode in [
+            "league_match_pair_oneshot_config", "league_match_tournament_oneshot_config", "league_match_x_playoff_oneshot_config",
+            "fest_match_regular_direct_pair_config", "fest_match_tricolor_team_config", "coop_team_contest_config", "something_config",
+        ] {
+            assert_eq!(of(mode), "closed", "{mode}");
+        }
+        assert_eq!((of("minigame_config"), of("join_room_8_no_referee_config")), ("minigame", "party"));
     }
 
     #[test]
