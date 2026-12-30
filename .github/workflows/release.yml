@@ -1,9 +1,10 @@
 # The mod's release, built from source on GitHub's runners.
 #
-# - Pushing the tag v<VERSION> builds InkypaintMP-<version>.zip and SHA256SUMS, and puts them with infinity.json into a DRAFT
-#   release that has this version's entry of CHANGELOG.md as its notes. Publishing it stays a step of its own: a launcher never
-#   sees a draft.
+# - Pushing the tag v<VERSION> builds InkypaintMP-<version>.zip, nx-patch.zip (the patch for the Switch, nx/README.md) and
+#   SHA256SUMS, and puts them with infinity.json into a DRAFT release that has this version's entry of CHANGELOG.md as its notes.
+#   Publishing it stays a step of its own: a launcher never sees a draft.
 # - Run it by hand (Actions > Release > Run workflow) to build the same files without a release.
+# - The repository secret NX_KEY signs nx-patch.zip. Only a tag's run gets it.
 name: Release
 
 on:
@@ -39,9 +40,38 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  switch:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Test and build the patch for the Switch
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          KEY: ${{ github.ref_type == 'tag' && secrets.NX_KEY || '' }}
+        run: |
+          python -m pip install --quiet cryptography==44.0.3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $sign = @()
+          if ($env:KEY) { Set-Content "$env:RUNNER_TEMP/nx.key" $env:KEY; $sign = '--key', "$env:RUNNER_TEMP/nx.key" }
+          elseif ($env:TAG) { throw 'a release needs the secret NX_KEY, to sign nx-patch.zip' }
+          python infinity-sdk/switch/build.py make nx @sign
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nx-patch
+          path: rust/target/nx/inkypaintmp/nx-patch.zip
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [build]
+    needs: [build, switch]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -52,7 +82,13 @@ jobs:
         with:
           name: InkypaintMP
           path: dist
-      - run: cd dist && sha256sum -c SHA256SUMS
+      - uses: actions/download-artifact@v8
+        with:
+          name: nx-patch
+          path: nx-patch
+      - run: |
+          cd dist && sha256sum -c SHA256SUMS
+          cp ../nx-patch/nx-patch.zip . && sha256sum nx-patch.zip >> SHA256SUMS
       - name: Notes (this version's CHANGELOG entry)
         run: |
           v="$(tr -d '\r\n' < VERSION)"

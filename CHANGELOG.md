@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0
+
+- **A patch for the Nintendo Switch.** Consoles play on the same servers as PCs, with the same Infinity account and friends. It is for
+  the game's version 12.0.1, and the [Infinity app for the Switch](https://github.com/InfinityMP/infinity-switch) installs it.
+- **Battles between players far from each other start.** One player's game could miss that the battle had begun, and both ended with a
+  communication error. The official server has this since 29 December; whoever runs a server of their own needs this version.
+
 ## 0.1.1
 
 - **Inkypaint's in-game overlay works.** Press Shift+Tab, or Home on a controller: the frame rate display, the logs, the launcher,

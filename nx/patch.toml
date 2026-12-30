@@ -1,5 +1,4 @@
 # The patch for the Switch, made with the Infinity SDK's kit (infinity-sdk/switch/README.md explains every setting).
-# Not released: README.md says what is missing.
 name = "InkypaintMP"
 version_file = "../VERSION"
 # Infinity's directory has the servers under this name.
@@ -15,3 +14,10 @@ out = "../rust/target/nx"
 certificate_name = "gamesync.npln.nintendo.net"
 sign_in = "seat"
 # No [[route]]: the rules are in game.h, because the NAT check has a port of its own on the server.
+
+# The server knows a player by a number made from this and the gamertag. The game compares it with those of its friends.
+account = "inkypaintmp-user/"
+# The game's friends are the player's Infinity friends. It shows a private battle to friends only.
+friends = true
+# The game wants the news folder of its region, with a file in it, before it opens its lobby.
+news = ["us-default", "eu-default", "jp-default", "ap-default"]

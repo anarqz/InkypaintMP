@@ -1,8 +1,8 @@
 # InkypaintMP
 
 Online play for [Inkypaint](https://github.com/anarqz/Inkypaint), through the game's own menus: the plaza, the lobby and
-private battles, with your Infinity account and your Infinity friends. This repository has the mod, the server, and the code of
-a patch for the Nintendo Switch that isn't finished yet. Part of [InfinityMP](https://github.com/InfinityMP).
+private battles, with your Infinity account and your Infinity friends. This repository has the mod, the server, and
+the patch for the Nintendo Switch. Part of [InfinityMP](https://github.com/InfinityMP).
 
 **There is an official server**, "Infinity Official" in the launcher: `https://inkypaintmp.anarqz.dev`, in São Paulo, with 50 places. [You can run one too](#run-a-server), for your friends or for everybody.
 
@@ -14,6 +14,9 @@ full room of eight yet, two players at home in different places, or the relay fo
 You need Windows and [this project's version of Inkypaint](https://github.com/anarqz/Inkypaint/releases), set up with update 12.0.1. The usual one can't load this mod yet.
 
 **With the [Infinity Launcher](https://infinitymp.dev)**: install the game there, sign in, choose a server, press Play.
+
+**On a Nintendo Switch** that runs homebrew, with the game's version 12.0.1: install the patch in the
+[Infinity app for the Switch](https://github.com/InfinityMP/infinity-switch), and sign in there.
 
 **By hand:**
 
@@ -79,7 +82,7 @@ Keep that folder safe: it has the server's keys. The players' saves go into `sav
 - `rust/rules/` has what this game needs from a server; `rust/server/` is the server. They are built on
   [npln-protocol](https://github.com/anarqz/npln-protocol) and
   [NobodyPlaysLonelyNow](https://github.com/InfinityMP/NobodyPlaysLonelyNow).
-- `nx/` is [the unfinished patch for the Switch](nx/README.md).
+- `nx/` is [the patch for the Switch](nx/README.md).
 - `tools/dev/` starts a whole network on your own PC, with made-up players: `network.ps1`, then `game.ps1` for each of them.
 
 ## Rules

@@ -2,8 +2,9 @@
 #pragma once
 #include "infinity_switch.h"
 
-// The lobby has every one of the game's services on one port. The NAT check answers on its own, 10025/UDP, at the same
-// address: both of its names lead there, as they do on the PC.
+// The lobby has every one of the game's services on one port. The NAT check answers on its own, which the seat server names, at the
+// same address: both of its names lead there, as they do on the PC. The game itself always asks at 10025/UDP.
+#define NAT_CHECK 10025
 
 // "%" (filled in later by the system) or "lp1", then exactly `rest`.
 static int environment_then(const char *s, const char *rest) {
@@ -28,7 +29,8 @@ static int name_rule(const char *name) {
     if ((s = skip(name, "gamesync.npln.nintendo.net"))) return *s ? NAME_REFUSED : NAME_SERVER;
     if ((s = skip(name, "nncs1-")) || (s = skip(name, "nncs2-")))
         return environment_then(s, ".n.n.srv.nintendo.net") ? NAME_SERVER : NAME_REFUSED;
-    if ((s = after_tenant(name)) && environment_then(s, ".t.npln.srv.nintendo.net")) return NAME_SERVER;
+    // (".p": a server that the game looks up when a battle starts)
+    if ((s = after_tenant(name)) && (environment_then(s, ".t.npln.srv.nintendo.net") || environment_then(s, ".p.srv.nintendo.net"))) return NAME_SERVER;
     return NAME_REFUSED;
 }
 
@@ -41,9 +43,16 @@ static _Bool tcp_out(Endpoint server, Endpoint *to) {
     return 1;
 }
 
-// UDP is the NAT check, the other players and the relay: all of it at its real address and port.
-static _Bool udp_out(Endpoint server, Endpoint *to) { return (void)server, (void)to, 0; }
+// UDP is the NAT check, at the port that the server has for it, and the other players and the relay, all at their real addresses.
+static _Bool udp_out(Endpoint server, Endpoint *to) {
+    if (!server.ip || !nat_port || to->ip != server.ip || to->port != NAT_CHECK) return 0;
+    to->port = nat_port;
+    return 1;
+}
 
 static _Bool udp_in(Endpoint server, Endpoint *from, u8 *data, i64 size) {
-    return (void)server, (void)from, (void)data, (void)size, 0;
+    (void)data, (void)size;
+    if (!server.ip || !nat_port || from->ip != server.ip || from->port != nat_port) return 0;
+    from->port = NAT_CHECK;
+    return 1;
 }

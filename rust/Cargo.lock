@@ -1016,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "inkypaintmp-mod"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "infinity 0.1.0",
@@ -1029,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "inkypaintmp-rules"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "lobby",
  "product",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "inkypaintmp-server"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "ed25519-dalek",
