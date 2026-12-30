@@ -68,8 +68,24 @@ Three things to know:
 - Battles go from player to player. The server brings the players together, and relays only what can't go directly.
 
 Without Docker, build `rust/` and run `server host --help`. Settings of your own go into `server.local.toml` in the data folder.
-Keep that folder safe: it has the server's keys. The players' saves go into `saves` in the folder where the server runs;
-`INKYPAINTMP_SAVES` names another one, which a service that may not write there needs.
+Keep that folder safe: it has the server's keys.
+
+### What the server keeps
+
+One SQLite database, `inkypaintmp.db`, in the folder `saves` where the server runs. `INKYPAINTMP_SAVES` names another folder, which a
+service that may not write there needs. In it are each player's Infinity name and id, when they first and last played, their save, their
+records, their plaza posts with the drawings, their likes and their reports. The save files of version 0.2.0 and before are taken into it
+at the first start, and stay where they are.
+
+**Plaza posts are seen by everybody on the server.** The server keeps the last 20 of each player and the last 2,000 of all. To look after
+them, also while the server runs (with Docker: `docker compose exec server inkypaintmp-entrypoint server plaza list`):
+
+    server plaza list                   # the posts, the newest first
+    server plaza picture <post> <file>  # write a post's picture into a file
+    server plaza remove <post>
+    server plaza block <player>         # nobody sees the player's posts, and they can write no more; also: unblock, blocked
+    server plaza reports                # what players reported
+    server plaza backup <file>          # a copy of the database: don't copy the file itself while the server runs
 
 ## Build
 

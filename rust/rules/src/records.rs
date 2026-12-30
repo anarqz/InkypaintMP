@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 the InkypaintMP contributors. Part of InkypaintMP.
 // Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow (AGPL-3.0-or-later + ADDITIONAL-TERMS.md)
-//! The players' records: what the game asks for as documents of its battles and shifts, kept beside the saves.
+//! The players' records: what the game asks for as documents of its battles and shifts. They are documents like the rest
+//! ([`crate::documents`]), but the server alone writes them.
 //!
 //! The game reads a document, is told there is none, and asks for a first one. It asks again without end while the
 //! answer lacks what it needs: with no rating in it, it stayed at "Creating room..." (2026-12-27).
 
 use lobby::toyohr::{self, FirstRecord};
-use lobby::value::{Document, Fields, Value};
-use lobby::{code, users};
+use lobby::value::{Fields, Value};
+use rusqlite::{params, OptionalExtension};
 
-use crate::saves::{Answer, Saves};
+use crate::db::{self, failed, invalid, Answer, Db};
 use crate::{schedule, TENANT};
 
 /// The names of the four ranked rules in the records: zones, tower, rainmaker, clams.
@@ -88,40 +89,35 @@ fn kind(coop: bool) -> &'static str {
     if coop { "CoopUserAttribute" } else { "VsUserAttribute" }
 }
 
-/// The game's name of the document `kind` of `user`.
-fn name(user: &str, kind: &str) -> String {
-    format!("{TENANT}/documents/services/GameRecord/users/{user}/{kind}/Data")
-}
-
-impl Saves {
-    /// The answer to a first record `{1 attributes, 2 document}`.
-    pub fn first_record(&self, user: &str, body: &[u8]) -> Answer {
-        let asked = toyohr::first_record(body).map_err(|e| (code::INVALID_ARGUMENT, e.to_string()))?;
-        let kind = kind(asked.coop);
-        let record = begun(&asked, self.fields(user, kind)?.unwrap_or_default());
-        self.keep_fields(user, kind, &record)?;
-        Ok(toyohr::initialized(&record, &name(user, kind)))
-    }
-
-    /// The document a player asks for `{1 name}`: its own records, or there is none.
-    pub fn document(&self, user: &str, body: &[u8], now: u64) -> Answer {
-        let asked = lobby::wire::str_field(body, 1).ok().flatten().unwrap_or_default();
-        let none = || (code::NOT_FOUND, "no such document".to_owned());
-        let path = asked.split_once("/documents/services/GameRecord/users/").ok_or_else(none)?.1;
-        let mut parts = path.split('/');
-        let (Some(owner), Some(part), Some("Data"), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Err(none()) };
-        let own = owner == "current" || users::same_user(owner, user);
-        let kind = [kind(true), kind(false)].into_iter().find(|k| *k == part && own).ok_or_else(none)?;
-        let fields = self.fields(user, kind)?.ok_or_else(none)?;
-        Ok(Document::new(name(user, kind), fields, now).encode().into_bytes())
-    }
+/// The answer to a first record `{1 attributes, 2 document}`. `now` in milliseconds.
+pub fn first(db: &Db, user: &str, body: &[u8], now: u64) -> Answer {
+    let asked = toyohr::first_record(body).map_err(invalid)?;
+    let path = db::record(user, kind(asked.coop));
+    let record = db.with(|t| {
+        let kept: Option<Vec<u8>> = t.query_row("SELECT fields FROM documents WHERE path = ?1", [&path], |r| r.get(0)).optional().map_err(failed)?;
+        let record = begun(&asked, kept.map(|k| Fields::decode(&k)).transpose().map_err(failed)?.unwrap_or_default());
+        t.execute(
+            "INSERT INTO documents VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT (path) DO UPDATE SET fields = excluded.fields, updated = excluded.updated",
+            params![path, user, record.encode().0, now as i64],
+        )
+        .map_err(failed)?;
+        Ok(record)
+    })?;
+    Ok(toyohr::initialized(&record, &format!("{TENANT}/documents/{path}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::saves::tests::{Folder, USER};
+    use crate::db::tests::USER;
+    use crate::documents::Documents;
     use lobby::wire::{self, Msg};
+    use lobby::{ugc, Asked};
+
+    fn read(documents: &Documents, user: &str, path: &str) -> Answer {
+        let body = Msg::new().bytes(1, format!("tenants/current/documents/services/{path}")).0;
+        documents.answer(&Asked { path: ugc::GET_DOCUMENT, user, name: None, body: &body, friends: None, port: 8905 }, 5).unwrap().map(|mut m| m.remove(0))
+    }
 
     fn attributes(answer: &[u8], field: u32) -> Fields {
         Fields::decode(wire::bytes_field(answer, field).unwrap().unwrap()).unwrap()
@@ -130,40 +126,38 @@ mod tests {
     /// The three requests of the game's own, on its way to "Creating room...".
     #[test]
     fn a_first_record_has_what_it_was_asked_for_and_is_kept() {
-        let dir = Folder::new("records");
-        let saves = Saves::at(dir.0.clone());
+        let documents = Documents::default();
+        let first = |body: &[u8]| first(&documents.db, USER, body, 5);
         let user = Msg::new().bytes(1, "tenants/current/users/current");
-        let read = |kind: &str| saves.document(USER, &Msg::new().bytes(1, format!("tenants/current/documents/services/GameRecord/users/{USER}/{kind}/Data")).0, 5);
+        let read = |kind: &str| read(&documents, USER, &format!("GameRecord/users/{USER}/{kind}/Data"));
         assert_eq!(read("VsUserAttribute").unwrap_err().0, 5);
 
         // {6 {1 season, 2 rate}}
         let body = user.clone().msg(6, &Msg::new().varint(1, 1).fixed64(2, 1200.5f64.to_bits()));
-        let got = attributes(&saves.first_record(USER, &body.0).unwrap(), 1);
+        let got = attributes(&first(&body.0).unwrap(), 1);
         assert_eq!((got.get("mmr_initialized_tw"), got.get("mmr_rate_tw")), (Some(&Value::Bool(true)), Some(&Value::Double(1200.5))));
         assert_eq!(attributes(&read("VsUserAttribute").unwrap(), 2), got);
         // {7 zones, 11 zones for X}: the rest stays.
-        let got = attributes(&saves.first_record(USER, &user.clone().bytes(7, "").bytes(11, "").0).unwrap(), 1);
+        let got = attributes(&first(&user.clone().bytes(7, "").bytes(11, "").0).unwrap(), 1);
         assert_eq!((got.get("mmr_rate_ar"), got.get("x_power_ar")), (Some(&Value::Double(RATE)), Some(&Value::Double(X_RATE))));
         assert_eq!(got.get("mmr_rate_tw"), Some(&Value::Double(1200.5)));
         assert!(!got.contains("mmr_rate_cl"));
 
         // {15 {}}, then {16 {1 shift, 2 kind}}
-        let shift = |m: &Msg| attributes(&saves.first_record(USER, &m.0).unwrap(), 1).get("shift_id").cloned();
+        let shift = |m: &Msg| attributes(&first(&m.0).unwrap(), 1).get("shift_id").cloned();
         assert_eq!(shift(&user.clone().bytes(15, "")), Some(Value::str("")));
         assert_eq!(shift(&user.clone().msg(16, &Msg::new().bytes(1, "20261226080000").bytes(2, "Normal"))), Some(Value::str("20261226080000")));
     }
 
     #[test]
     fn a_player_reads_its_own_records_only() {
-        let dir = Folder::new("others");
-        let saves = Saves::at(dir.0.clone());
-        saves.first_record(USER, &Msg::new().msg(18, &Msg::new().varint(1, 1)).0).unwrap();
+        let documents = Documents::default();
+        first(&documents.db, USER, &Msg::new().msg(18, &Msg::new().varint(1, 1)).0, 5).unwrap();
         let other = "00000000-1111-2222-3333-4444444";
         for path in ["GameRecord/users/{}/VsUserAttribute/Data", "Hammer/users/{}/UserAttribute/Data", "GameRecord/users/{}/../Data"] {
-            let body = Msg::new().bytes(1, format!("tenants/current/documents/services/{}", path.replace("{}", USER)));
-            let own = saves.document(USER, &body.0, 5);
-            assert_eq!(own.is_ok(), path.contains("Vs"), "{path}");
-            assert_eq!(saves.document(other, &body.0, 5).unwrap_err().0, 5);
+            let path = path.replace("{}", USER);
+            assert_eq!(read(&documents, USER, &path).is_ok(), path.contains("Vs"), "{path}");
+            assert_eq!(read(&documents, other, &path).unwrap_err().0, 5);
         }
     }
 }

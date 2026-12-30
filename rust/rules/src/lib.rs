@@ -11,8 +11,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lobby::value::{Fields, Value};
 use lobby::rules::MatchGroup;
-use lobby::{code, toyohr, users, GameRules, SessionRules};
+use lobby::{code, toyohr, users, Asked, GameRules, SessionRules};
+use rusqlite::params;
 
+mod db;
+mod documents;
+pub mod plaza;
 mod records;
 mod referee;
 mod saves;
@@ -92,14 +96,37 @@ fn kind(mode: &str) -> &'static str {
 }
 
 /// The game's rules: what it needs to sign in, to open its lobby and to play.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Rules {
     saves: saves::Saves,
+    documents: documents::Documents,
     /// The account's name of every player who asked something, by user id.
     names: Arc<Mutex<HashMap<String, String>>>,
 }
 
+impl Default for Rules {
+    /// With the server's database, or in a test with one in memory.
+    fn default() -> Self {
+        let db = db::Db::default();
+        Self { saves: saves::Saves { db: db.clone() }, documents: documents::Documents::new(db), names: Arc::default() }
+    }
+}
+
 impl Rules {
+    /// A player and their account's name: the first time since the server started, when it is another one, and when they
+    /// read their save, which a game does as it starts.
+    fn seen(&self, path: &str, user: &str, name: &str, now: u64) {
+        let new = self.names().get(user).is_none_or(|n| n != name);
+        if new {
+            self.names().insert(user.to_owned(), name.to_owned());
+        }
+        if new || path == toyohr::GET_SAVE {
+            let sql = "INSERT INTO players VALUES (?1, ?2, ?3, ?3) ON CONFLICT (user) DO UPDATE SET name = excluded.name, last_seen = excluded.last_seen";
+            // What fails is in the log, and the call itself does not need it.
+            let _ = self.documents.db.with(|t| t.execute(sql, params![user, name, now as i64]).map_err(db::failed));
+        }
+    }
+
     fn names(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -118,24 +145,33 @@ impl GameRules for Rules {
         true
     }
 
-    fn call(&self, path: &str, user: &str, name: Option<&str>, body: &[u8], now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
-        if let Some(name) = name {
-            let mut names = self.names();
-            if names.get(user).is_none_or(|n| n != name) {
-                names.insert(user.to_owned(), name.to_owned());
-            }
+    fn answers(&self, asked: &Asked, now: f64) -> Option<Result<Vec<Vec<u8>>, (u32, String)>> {
+        let ms = (now * 1000.0) as u64;
+        if let Some(name) = asked.name {
+            self.seen(asked.path, asked.user, name, ms);
         }
+        if let Some(answer) = self.documents.answer(asked, ms) {
+            return Some(answer);
+        }
+        let answer = plaza::answer(&self.documents.db, asked, ms).or_else(|| self.call(asked.path, asked.user, asked.name, asked.body, now));
+        answer.map(|a| a.map(|m| vec![m]))
+    }
+
+    /// The rest of [`Self::answers`]: one message, and nothing about friends.
+    fn call(&self, path: &str, user: &str, name: Option<&str>, body: &[u8], now: f64) -> Option<Result<Vec<u8>, (u32, String)>> {
         match path {
             // None. An empty OK makes the game abort.
             toyohr::GET_VIOLATION => Some(Err((code::NOT_FOUND, "no violation".into()))),
             // Nobody has put anything there.
-            toyohr::LOCKER_DOCUMENTS | toyohr::CANOLA_DOCUMENTS => Some(Ok(Vec::new())),
-            toyohr::RUN_QUERY => Some(Ok(toyohr::no_documents(now as u64))),
-            toyohr::GET_DOCUMENT => Some(self.saves.document(user, body, now as u64)),
-            toyohr::INITIALIZE_ATTRIBUTES => Some(self.saves.first_record(user, body)),
+            toyohr::LOCKER_DOCUMENTS => Some(Ok(Vec::new())),
+            toyohr::INITIALIZE_ATTRIBUTES => Some(records::first(&self.documents.db, user, body, (now * 1000.0) as u64)),
             toyohr::CREATE_FEST_POWER => Some(fest_power(user, body, now as u64)),
             _ => schedule::answer(TENANT, path, body, now).map(Ok).or_else(|| self.saves.answer(TENANT, path, user, name, body, now)),
         }
+    }
+
+    fn file(&self, name: &str, sent: Option<&[u8]>, now: f64) -> Result<Vec<u8>, u16> {
+        self.documents.file(name, sent, (now * 1000.0) as u64)
     }
 
     fn host_names(&self) -> Vec<String> {
@@ -330,7 +366,7 @@ mod tests {
     fn others_read_the_accounts_name_in_a_session() {
         let rules = Rules::default();
         let (ana, bia) = ("9f3cac10-3fba-5e84-a27a-7dcd23d", "7f891319-729a-51bc-b298-ca8a2af");
-        rules.call(toyohr::GET_VIOLATION, ana, Some("Ana_1"), &[], 1.0);
+        rules.answers(&Asked { path: toyohr::GET_VIOLATION, user: ana, name: Some("Ana_1"), body: &[], friends: None, port: 8905 }, 1.0);
         let after = |document: &str, writer: &str| {
             let mut fields = Fields::new().with("name", Value::str("Player")).with("done_match_step", Value::Int(1));
             rules.rewrite_fields("private_match_config", document, writer, 1, &mut fields);
@@ -356,12 +392,15 @@ mod tests {
     /// Every call the game makes on its way into its lobby has an answer, and none is an empty violation.
     #[test]
     fn the_way_into_the_lobby_is_answered() {
-        let dir = saves::tests::Folder::new("way");
-        let rules = Rules { saves: saves::Saves::at(dir.0.clone()), ..Rules::default() };
+        let rules = Rules::default();
         let id = rules.user_id(TENANT, "9f3cac10-3fba-5e84-a27a-7dcd23d9966e");
         assert_eq!(id.len(), 31);
         assert!(lobby::users::is_user_id(&id));
-        let call = |path: &str| rules.call(path, &id, None, &[], 1_798_400_000.0);
+        let query = lobby::wire::Msg::new().bytes(1, "tenants/current/documents/users/current").0;
+        let call = |path: &str| {
+            let body = if path == toyohr::RUN_QUERY { &query[..] } else { &[] };
+            rules.answers(&Asked { path, user: &id, name: Some("Ana_1"), body, friends: None, port: 8905 }, 1_798_400_000.0)
+        };
         for path in [
             toyohr::VS_SCHEDULES, toyohr::VS_PARAMS, toyohr::COOP_SCHEDULES, toyohr::SEASON_SCHEDULES, toyohr::LEAGUE_SCHEDULES,
             toyohr::LOCKER_DOCUMENTS, toyohr::CANOLA_DOCUMENTS, toyohr::RUN_QUERY, toyohr::FEST_SCHEDULE, toyohr::INITIALIZE_ATTRIBUTES,

@@ -9,6 +9,8 @@ license.workspace = true
 product.workspace = true
 lobby.workspace = true
 tracing = "0.1"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }   # as the seat server's
 
 [dev-dependencies]
 lobby = { workspace = true, features = ["testkit"] }

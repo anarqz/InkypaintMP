@@ -564,6 +564,9 @@ dependencies = [
  "h2",
  "hmac",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "md-5",
  "product",
  "rand 0.8.8",
@@ -1033,6 +1036,8 @@ version = "0.2.0"
 dependencies = [
  "lobby",
  "product",
+ "rand 0.8.8",
+ "rusqlite",
  "tracing",
 ]
 

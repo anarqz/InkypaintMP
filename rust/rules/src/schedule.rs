@@ -89,6 +89,16 @@ fn coop_slot(number: u64) -> CoopSlot {
     }
 }
 
+/// The game's switches that the server sets.
+fn params() -> Fields {
+    Fields::new()
+        // Without the word the game keeps the matchmaking of its versions before 12.
+        .with("XMatchmakeV12", Value::Bool(true))
+        // A post for the plaza is kept as a picture and sent here. Without the word the game first shares it on a social
+        // network, with a service of the console that Inkypaint lacks: it ends there (2026-12-30).
+        .with("IsAbleToSendImageWithoutSns", Value::Bool(true))
+}
+
 /// The answer to a call of the game's schedules, if `path` is one.
 pub fn answer(tenant: &str, path: &str, body: &[u8], now: f64) -> Option<Vec<u8>> {
     let now = now as u64;
@@ -115,8 +125,7 @@ pub fn answer(tenant: &str, path: &str, body: &[u8], now: f64) -> Option<Vec<u8>
         }
         // No events.
         toyohr::LEAGUE_SCHEDULES => Vec::new(),
-        // Without the word the game keeps the matchmaking of its versions before 12.
-        toyohr::VS_PARAMS => toyohr::vs_params(&target, SET, at / VS_SECS * VS_SECS, &Fields::new().with("XMatchmakeV12", Value::Bool(true))),
+        toyohr::VS_PARAMS => toyohr::vs_params(&target, SET, at / VS_SECS * VS_SECS, &params()),
         _ => return None,
     })
 }
@@ -171,6 +180,13 @@ mod tests {
             assert!(stages.len() == 10 && stages.iter().all(|n| (1..=VS_STAGES).contains(n)));
             assert_eq!(ranked.iter().map(|r| r.rule).collect::<HashSet<_>>(), (1..=4).collect());
         }
+    }
+
+    #[test]
+    fn a_post_needs_no_social_network() {
+        let sent = Fields::decode(wire::bytes_field(&asked(toyohr::VS_PARAMS, NOW)[0], 4).unwrap().unwrap()).unwrap();
+        assert_eq!(sent.get("IsAbleToSendImageWithoutSns"), Some(&Value::Bool(true)));
+        assert_eq!(sent.get("XMatchmakeV12"), Some(&Value::Bool(true)));
     }
 
     #[test]

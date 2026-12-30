@@ -2,6 +2,10 @@
 
 ## Next
 
+- **Drawings in the plaza.** Post a drawing, and everybody on the server sees it, your friends' first. You can like and report posts.
+  The server has to have this version too.
+- **The server keeps everything in one database**, `inkypaintmp.db`, and takes the players' saves of the versions before into it at the
+  first start. `server plaza` lists and removes posts, and blocks who posts what they should not. The README says what is kept.
 - **The server says who plays on a console**, and the launcher shows it beside the player's name in the lobbies. The patch for the
   Switch stays as it is; whoever runs a server of their own needs this version.
 

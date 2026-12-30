@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 the InkypaintMP contributors. Part of InkypaintMP.
+// Built on NobodyPlaysLonelyNow by anarqz, https://github.com/InfinityMP/NobodyPlaysLonelyNow (AGPL-3.0-or-later + ADDITIONAL-TERMS.md)
+//! The game's documents and their files: who may read and write which, and the game's calls about them.
+//!
+//! | Path | Read by | Written by |
+//! |---|---|---|
+//! | `users/<user>/…` | the player | the player |
+//! | `services/GameRecord/users/<user>/…` | the player | the server ([`crate::records`]) |
+//! | `services/toyohr/interfaces/canola/{picturePosts,deckPosts}/<uuid>` | everybody | who wrote it first |
+//!
+//! There is no document anywhere else. A drawing is a post's file: the game asks for an address, sends the file there over
+//! HTTPS, and then commits the post with that address. Another player's game asks where the file is and fetches it.
+//! An address is good for five minutes and cannot be guessed; the server never fetches one itself.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use lobby::ugc::{self, Content, Query, Stored, When, Write};
+use lobby::{code, users, Asked};
+use rusqlite::{params, OptionalExtension, Transaction};
+use tracing::info;
+
+use crate::db::{failed, invalid, Db, Refused};
+use crate::{plaza, TENANT};
+
+/// The largest file, and the largest document.
+const MAX_FILE: usize = 256 << 10;
+const MAX_FIELDS: usize = 256 << 10;
+/// What a player can have.
+const MAX_DOCUMENTS: i64 = 200;
+const MAX_BYTES: i64 = 8 << 20;
+
+/// How long an address is good for, in milliseconds.
+const LINK_MS: u64 = 5 * 60 * 1000;
+/// Files on their way: they are in memory until their commit.
+const MAX_UPLOADS: usize = 128;
+const MAX_UPLOADS_EACH: usize = 8;
+const MAX_DOWNLOADS: usize = 8_192;
+
+/// The host of an address: the tenant's own, which the lobby's certificate covers and the game reaches as the lobby.
+const HOST: &str = "lp1.t.npln.srv.nintendo.net";
+
+const POSTS: [&str; 2] = ["services/toyohr/interfaces/canola/picturePosts/", "services/toyohr/interfaces/canola/deckPosts/"];
+
+const ALREADY_EXISTS: u32 = 6;
+const PERMISSION_DENIED: u32 = 7;
+const RESOURCE_EXHAUSTED: u32 = 8;
+const FAILED_PRECONDITION: u32 = 9;
+
+/// Where a document is, seen by a player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Own,
+    Record,
+    Post,
+}
+
+/// The path that the name of a document has in the database, for `user`. `None`: nothing of theirs can be there.
+fn place(name: &str, user: &str) -> Option<(String, Place)> {
+    let tenant = name.split_once("/documents/")?.0;
+    if tenant != TENANT && tenant != "tenants/current" {
+        return None;
+    }
+    let path = ugc::path(name)?;
+    if path.split('/').count() % 2 != 0 {
+        return None;
+    }
+    if POSTS.iter().any(|p| path.strip_prefix(p).is_some_and(is_uuid)) {
+        return Some((path.to_owned(), Place::Post));
+    }
+    own(path, user).map(|p| (p, if path.starts_with("users/") { Place::Own } else { Place::Record }))
+}
+
+/// A path of a player's own, with their id in full.
+fn own(path: &str, user: &str) -> Option<String> {
+    ["users/", "services/GameRecord/users/"].iter().find_map(|prefix| {
+        let (owner, rest) = path.strip_prefix(prefix)?.split_once('/').unwrap_or((path.strip_prefix(prefix)?, ""));
+        let rest = if rest.is_empty() { String::new() } else { format!("/{rest}") };
+        (owner == "current" || users::same_user(owner, user)).then(|| format!("{prefix}{user}{rest}"))
+    })
+}
+
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(n, b)| if matches!(n, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+}
+
+pub fn is_post(path: &str) -> bool {
+    POSTS.iter().any(|p| path.starts_with(p))
+}
+
+/// The path of a post by its name, whoever asks.
+pub fn post(name: &str) -> Option<String> {
+    place(name, "").filter(|(_, p)| *p == Place::Post).map(|(path, _)| path)
+}
+
+fn none() -> Refused {
+    (code::NOT_FOUND, "no such document".into())
+}
+
+/// A document from a row `path, fields, created, updated, likes`, with its likes when it is a post.
+pub fn from_row(r: &rusqlite::Row) -> rusqlite::Result<(String, Stored)> {
+    let (path, mut fields): (String, Vec<u8>) = (r.get(0)?, r.get(1)?);
+    if is_post(&path) {
+        let likes = lobby::value::Value::Int(r.get(4)?).encode();
+        fields = ugc::set(&fields, plaza::LIKES, Some(&likes.0)).unwrap_or(fields);
+    }
+    let document = Stored {
+        name: format!("{TENANT}/documents/{path}"),
+        fields,
+        created: r.get::<_, i64>(2)? as u64,
+        updated: r.get::<_, i64>(3)? as u64,
+    };
+    Ok((path, document))
+}
+
+pub const COLUMNS: &str = "d.path, d.fields, d.created, d.updated, (SELECT count(*) FROM likes l WHERE l.path = d.path)";
+
+fn read(db: &Transaction, name: &str, user: &str) -> Result<Option<Stored>, Refused> {
+    let Some((path, place)) = place(name, user) else { return Ok(None) };
+    if place == Place::Post && !plaza::may_see(db, &path, user)? {
+        return Ok(None);
+    }
+    let row = db.query_row(&format!("SELECT {COLUMNS} FROM documents d WHERE d.path = ?1"), [path], from_row);
+    Ok(row.optional().map_err(failed)?.map(|(_, d)| d))
+}
+
+/// The file an upload brought, or that is still to come.
+#[derive(Debug)]
+struct Upload {
+    user: String,
+    until: u64,
+    body: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Default)]
+struct Links {
+    up: HashMap<String, Upload>,
+    /// The document of the file, and until when.
+    down: HashMap<String, (String, u64)>,
+}
+
+/// The documents of all players.
+#[derive(Clone, Debug, Default)]
+pub struct Documents {
+    pub db: Db,
+    links: Arc<Mutex<Links>>,
+}
+
+fn token() -> String {
+    rand::random::<[u8; 32]>().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn address(port: u16, kind: &str, token: &str) -> String {
+    format!("https://{}.{HOST}:{port}/files/{kind}/{token}", TENANT.trim_start_matches("tenants/"))
+}
+
+impl Documents {
+    pub fn new(db: Db) -> Self {
+        Self { db, links: Arc::default() }
+    }
+
+    fn links(&self) -> MutexGuard<'_, Links> {
+        self.links.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The answer to a call about documents, if this is one. `now` in milliseconds.
+    pub fn answer(&self, asked: &Asked, now: u64) -> Option<Result<Vec<Vec<u8>>, Refused>> {
+        let user = asked.user;
+        let one = |a: Result<Vec<u8>, Refused>| a.map(|m| vec![m]);
+        Some(match asked.path {
+            ugc::GET_DOCUMENT => one(ugc::get_request(asked.body).map_err(invalid).and_then(|wanted| {
+                let found = self.db.with(|t| read(t, &wanted.name, user))?.ok_or_else(none)?;
+                wanted.answer(found).map_err(invalid)
+            })),
+            ugc::BULK_GET => ugc::bulk_get_request(asked.body).map_err(invalid).and_then(|all| {
+                self.db.with(|t| all.iter().map(|w| ugc::bulk_got(w, read(t, &w.name, user)?, now).map_err(invalid)).collect())
+            }),
+            ugc::RUN_QUERY => self.query(user, asked.body, now),
+            ugc::COMMIT => one(self.commit(asked, now)),
+            ugc::ISSUE_UPLOAD | plaza::REPORT_UPLOAD => one(self.upload(asked, now)),
+            ugc::ISSUE_ATTACHMENT => one(self.attachment(asked, now).and_then(|uri| uri.map(|u| ugc::address(&u)).ok_or_else(none))),
+            ugc::BULK_ISSUE_ATTACHMENT => one(self.attachment(asked, now).map(|uri| ugc::address(&uri.unwrap_or_default()))),
+            _ => return None,
+        })
+    }
+
+    /// A query finds a player's own documents only.
+    fn query(&self, user: &str, body: &[u8], now: u64) -> Result<Vec<Vec<u8>>, Refused> {
+        let mut query = Query::read(body).map_err(invalid)?;
+        let mut mine = Vec::new();
+        if let Some(parent) = own(&query.parent, user) {
+            let sql = format!("SELECT {COLUMNS} FROM documents d WHERE d.owner = ?1 AND substr(d.path, 1, length(?2)) = ?2");
+            let below = format!("{parent}/");
+            mine = self.db.with(|t| {
+                let mut s = t.prepare_cached(&sql).map_err(failed)?;
+                let rows = s.query_map([user, &below], from_row).map_err(failed)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(failed)
+            })?;
+            query.parent = parent;
+        }
+        query.answer(mine.iter().map(|(p, d)| (p.as_str(), d)), MAX_DOCUMENTS as usize, now).map_err(invalid)
+    }
+
+    // ---- writes ------------------------------------------------------------------------------
+
+    fn commit(&self, asked: &Asked, now: u64) -> Result<Vec<u8>, Refused> {
+        let user = asked.user;
+        let writes = ugc::commit(asked.body).map_err(invalid)?;
+        let results = self.db.with(|t| {
+            let results = writes.iter().map(|w| self.write(t, asked, w, now)).collect::<Result<Vec<_>, _>>()?;
+            plaza::make_room(t, user)?;
+            let (documents, bytes): (i64, i64) = t
+                .query_row(
+                    "SELECT count(*), coalesce(sum(length(d.fields) + coalesce(length(a.body), 0)), 0)
+                     FROM documents d LEFT JOIN attachments a ON a.path = d.path WHERE d.owner = ?1",
+                    [user],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(failed)?;
+            if documents > MAX_DOCUMENTS || bytes > MAX_BYTES {
+                return Err((RESOURCE_EXHAUSTED, "this player has too much here".into()));
+            }
+            Ok(results)
+        })?;
+        // The files are in the database now.
+        let mut links = self.links();
+        for w in &writes {
+            if let Write::Attach { content: Content::At(uri), .. } = w {
+                links.up.remove(users::tail(uri));
+            }
+        }
+        info!(user, writes = writes.len(), "documents written");
+        Ok(ugc::committed(&results, now))
+    }
+
+    /// One write. Its answer: the values its changes made.
+    fn write(&self, db: &Transaction, asked: &Asked, write: &Write, now: u64) -> Result<Vec<Vec<u8>>, Refused> {
+        let user = asked.user;
+        let denied = || (PERMISSION_DENIED, "not this player's to write".to_owned());
+        let (path, place) = place(write.name(), user).filter(|(_, p)| *p != Place::Record).ok_or_else(denied)?;
+        let old: Option<(String, Vec<u8>, i64)> = db
+            .query_row("SELECT owner, fields, updated FROM documents WHERE path = ?1", [&path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()
+            .map_err(failed)?;
+        if old.as_ref().is_some_and(|(owner, ..)| owner != user) {
+            return Err(denied());
+        }
+        let updated = old.as_ref().map(|(.., at)| *at as u64);
+        let holds = |when: &Option<When>, updated: Option<u64>| match when {
+            Some(w) if !w.holds(updated) => Err(match w {
+                When::Exists(true) => none(),
+                When::Exists(false) => (ALREADY_EXISTS, "there is one already".into()),
+                When::Updated(_) => (FAILED_PRECONDITION, "written since".into()),
+            }),
+            _ => Ok(()),
+        };
+        let fields = old.map(|(_, f, _)| f).unwrap_or_default();
+        let (fields, values) = match write {
+            Write::Update { fields: new, mask, when, .. } => {
+                holds(when, updated)?;
+                (ugc::updated(&fields, new, mask.as_deref()).map_err(invalid)?, Vec::new())
+            }
+            Write::Transform { transforms, .. } => ugc::transformed(&fields, transforms, now).map_err(invalid)?,
+            Write::Delete { when, .. } => {
+                holds(when, updated)?;
+                db.execute("DELETE FROM documents WHERE path = ?1", [path]).map_err(failed)?;
+                return Ok(Vec::new());
+            }
+            Write::Detach { .. } => {
+                db.execute("DELETE FROM attachments WHERE path = ?1", [path]).map_err(failed)?;
+                return Ok(Vec::new());
+            }
+            Write::Attach { content, mime, when, .. } => {
+                updated.ok_or_else(none)?;
+                let had = db.query_row("SELECT created FROM attachments WHERE path = ?1", [&path], |r| r.get::<_, i64>(0)).optional();
+                holds(when, had.map_err(failed)?.map(|c| c as u64))?;
+                let body = match content {
+                    Content::Here(b) => b.clone(),
+                    Content::At(uri) => self.uploaded(asked, uri, now)?,
+                };
+                if body.len() > MAX_FILE || mime.len() > 100 {
+                    return Err((RESOURCE_EXHAUSTED, "the file is too large".into()));
+                }
+                // A drawing is a JPEG of 320x120 (2026-12-30), and other players' games would open what is there.
+                if place == Place::Post && !body.starts_with(&[0xff, 0xd8, 0xff]) {
+                    return Err(invalid("a post's file is a JPEG"));
+                }
+                info!(user, path, mime, bytes = body.len(), "a file for a document");
+                db.execute("INSERT OR REPLACE INTO attachments VALUES (?1, ?2, ?3, ?4)", params![path, mime, body, now as i64]).map_err(failed)?;
+                return Ok(Vec::new());
+            }
+        };
+        let fields = if place == Place::Post { plaza::signed(db, user, asked.name, fields)? } else { fields };
+        if fields.len() > MAX_FIELDS {
+            return Err((RESOURCE_EXHAUSTED, "the document is too large".into()));
+        }
+        // The time of a write always grows: the next one may name it.
+        let at = now.max(updated.map_or(0, |u| u + 1)) as i64;
+        db.execute(
+            "INSERT INTO documents VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT (path) DO UPDATE SET fields = excluded.fields, updated = excluded.updated",
+            params![path, user, fields, at],
+        )
+        .map_err(failed)?;
+        if place == Place::Post {
+            plaza::keep(db, &path, &fields)?;
+        }
+        Ok(values)
+    }
+
+    // ---- files -------------------------------------------------------------------------------
+
+    /// The file at an address of ours that this player was given.
+    fn uploaded(&self, asked: &Asked, uri: &str, now: u64) -> Result<Vec<u8>, Refused> {
+        let token = users::tail(uri);
+        let links = self.links();
+        let upload = links.up.get(token).filter(|u| uri == address(asked.port, "up", token) && u.user == asked.user && now < u.until);
+        upload.and_then(|u| u.body.clone()).ok_or_else(|| (FAILED_PRECONDITION, "no file came to that address".into()))
+    }
+
+    fn upload(&self, asked: &Asked, now: u64) -> Result<Vec<u8>, Refused> {
+        let user = asked.user;
+        let mut links = self.links();
+        links.up.retain(|_, u| now < u.until);
+        if links.up.len() >= MAX_UPLOADS || links.up.values().filter(|u| u.user == user).count() >= MAX_UPLOADS_EACH {
+            return Err((RESOURCE_EXHAUSTED, "too many files on their way".into()));
+        }
+        let token = token();
+        let uri = address(asked.port, "up", &token);
+        links.up.insert(token, Upload { user: user.to_owned(), until: now + LINK_MS, body: None });
+        Ok(ugc::address(&uri))
+    }
+
+    /// Where the file of a document is, if it has one and this player may see it.
+    fn attachment(&self, asked: &Asked, now: u64) -> Result<Option<String>, Refused> {
+        let user = asked.user;
+        let name = ugc::attachment_request(asked.body).map_err(invalid)?;
+        let Some((path, place)) = place(&name, user) else { return Ok(None) };
+        let there = self.db.with(|t| {
+            let has = t.query_row("SELECT 1 FROM attachments WHERE path = ?1", [&path], |_| Ok(())).optional().map_err(failed)?;
+            Ok(has.is_some() && (place != Place::Post || plaza::may_see(t, &path, user)?))
+        })?;
+        if !there {
+            return Ok(None);
+        }
+        let mut links = self.links();
+        links.down.retain(|_, (_, until)| now < *until);
+        if links.down.len() >= MAX_DOWNLOADS {
+            return Err((RESOURCE_EXHAUSTED, "too many files on their way".into()));
+        }
+        let token = token();
+        let uri = address(asked.port, "down", &token);
+        links.down.insert(token, (path, now + LINK_MS));
+        Ok(Some(uri))
+    }
+
+    /// A file sent to an address, or fetched from one. `Err`: an HTTP status.
+    pub fn file(&self, name: &str, sent: Option<&[u8]>, now: u64) -> Result<Vec<u8>, u16> {
+        match (name.split_once('/'), sent) {
+            (Some(("up", token)), Some(body)) => {
+                let mut links = self.links();
+                let upload = links.up.get_mut(token).filter(|u| now < u.until).ok_or(404u16)?;
+                if body.is_empty() || body.len() > MAX_FILE {
+                    return Err(if body.is_empty() { 400 } else { 413 });
+                }
+                // The same again is a second try; another file is not.
+                if upload.body.as_ref().is_some_and(|b| b != body) {
+                    return Err(409);
+                }
+                upload.body = Some(body.to_vec());
+                Ok(Vec::new())
+            }
+            (Some(("down", token)), None) => {
+                let path = self.links().down.get(token).filter(|(_, until)| now < *until).ok_or(404u16)?.0.clone();
+                let body = self.db.with(|t| t.query_row("SELECT body FROM attachments WHERE path = ?1", [path], |r| r.get(0)).optional().map_err(failed));
+                body.map_err(|_| 503u16)?.ok_or(404)
+            }
+            _ => Err(404),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::tests::{OTHER, USER};
+    use lobby::value::{Fields, Value};
+    use lobby::wire::{self, Msg};
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn ask(d: &Documents, user: &str, path: &str, body: &Msg) -> Result<Vec<Vec<u8>>, Refused> {
+        d.answer(&Asked { path, user, name: None, body: &body.0, friends: None, port: 8905 }, NOW).unwrap()
+    }
+    fn update(name: &str, n: i64) -> Msg {
+        let doc = Msg::new().bytes(1, name).msg(2, &Fields::new().with("n", Value::Int(n)).encode());
+        Msg::new().msg(2, &Msg::new().msg(1, &Msg::new().msg(1, &doc)))
+    }
+    fn name(path: &str) -> String {
+        format!("tenants/current/documents/{path}")
+    }
+
+    #[test]
+    fn a_player_reads_and_writes_only_what_is_theirs() {
+        let d = Documents::default();
+        let mine = name("users/current/things/1");
+        ask(&d, USER, ugc::COMMIT, &update(&mine, 1)).unwrap();
+        let get = |user: &str, n: &str| ask(&d, user, ugc::GET_DOCUMENT, &Msg::new().bytes(1, n));
+        let whole = name(&format!("users/{USER}/things/1"));
+        assert_eq!(get(USER, &whole).unwrap(), get(USER, &mine).unwrap());
+        assert_eq!(wire::str_field(&get(USER, &mine).unwrap()[0], 1).unwrap().unwrap(), format!("{TENANT}/documents/users/{USER}/things/1"));
+        assert_eq!((get(OTHER, &whole).unwrap_err().0, get(OTHER, &mine).unwrap_err().0), (5, 5));
+        for bad in [
+            whole.as_str(), &name("services/toyohr/interfaces/canola/other/1"), &name("things/1"), "tenants/other/documents/users/current/a/b",
+            &name("services/toyohr/interfaces/canola/picturePosts/not-an-id"), &name(&format!("services/GameRecord/users/{OTHER}/VsUserAttribute/Data")),
+        ] {
+            assert_eq!(ask(&d, OTHER, ugc::COMMIT, &update(bad, 2)).unwrap_err().0, PERMISSION_DENIED, "{bad}");
+        }
+        let query = |parent: &str| {
+            let q = Msg::new().bytes(1, parent).msg(2, &Msg::new().msg(2, &Msg::new().bytes(2, "things")));
+            let got = ask(&d, USER, ugc::RUN_QUERY, &q).unwrap();
+            got.iter().filter(|m| wire::bytes_field(m, 1).unwrap().is_some()).count()
+        };
+        assert_eq!((query("tenants/current/documents/users/current"), query(&name(&format!("users/{OTHER}"))), query("tenants/current/documents")), (1, 0, 0));
+        let bulk = ask(&d, USER, ugc::BULK_GET, &Msg::new().bytes(2, &mine).bytes(2, name("users/current/things/2"))).unwrap();
+        assert!(wire::bytes_field(&bulk[0], 1).unwrap().is_some() && wire::bytes_field(&bulk[1], 2).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_commit_is_whole_or_nothing_and_its_conditions_hold() {
+        let d = Documents::default();
+        let (a, b) = (name("users/current/things/a"), name("users/current/things/b"));
+        let first = |n: &str| Msg::new().msg(2, &Msg::new().msg(1, &Msg::new().msg(1, &Msg::new().bytes(1, n)).msg(3, &Msg::new().varint(1, 0))));
+        ask(&d, USER, ugc::COMMIT, &first(&a)).unwrap();
+        assert_eq!(ask(&d, USER, ugc::COMMIT, &first(&b).raw(&first(&a).0)).unwrap_err().0, ALREADY_EXISTS);
+        let get = |n: &str| ask(&d, USER, ugc::GET_DOCUMENT, &Msg::new().bytes(1, n));
+        assert!(get(&a).is_ok() && get(&b).is_err());
+        let large = Msg::new().bytes(1, &b).msg(2, &Fields::new().with("x", Value::str("x".repeat(MAX_FIELDS))).encode());
+        assert_eq!(ask(&d, USER, ugc::COMMIT, &Msg::new().msg(2, &Msg::new().msg(1, &Msg::new().msg(1, &large)))).unwrap_err().0, RESOURCE_EXHAUSTED);
+        ask(&d, USER, ugc::COMMIT, &Msg::new().msg(2, &Msg::new().msg(2, &Msg::new().bytes(1, &a)))).unwrap();
+        assert!(get(&a).is_err());
+        for n in 0..MAX_DOCUMENTS {
+            ask(&d, USER, ugc::COMMIT, &update(&name(&format!("users/current/things/{n}")), 1)).unwrap();
+        }
+        assert_eq!(ask(&d, USER, ugc::COMMIT, &update(&b, 1)).unwrap_err().0, RESOURCE_EXHAUSTED);
+    }
+
+    #[test]
+    fn a_posts_file_is_a_jpeg() {
+        let d = Documents::default();
+        let post = name("services/toyohr/interfaces/canola/picturePosts/11111111-2222-4333-8444-555555555555");
+        let with = |file: &[u8]| update(&post, 1).msg(2, &Msg::new().msg(3, &Msg::new().bytes(1, &post).bytes(2, file)));
+        assert_eq!(ask(&d, USER, ugc::COMMIT, &with(b"MZ")).unwrap_err().0, code::INVALID_ARGUMENT);
+        assert!(ask(&d, USER, ugc::GET_DOCUMENT, &Msg::new().bytes(1, &post)).is_err(), "nor the post");
+        ask(&d, USER, ugc::COMMIT, &with(&[0xff, 0xd8, 0xff, 0xe0])).unwrap();
+    }
+
+    #[test]
+    fn a_file_goes_up_is_attached_and_comes_down() {
+        let d = Documents::default();
+        let uri = |answer: Vec<Vec<u8>>| wire::str_field(&answer[0], 1).unwrap().unwrap();
+        let on = |uri: &str| uri.split_once("/files/").unwrap().1.to_owned();
+        let up = uri(ask(&d, USER, ugc::ISSUE_UPLOAD, &Msg::new()).unwrap());
+        assert!(up.starts_with("https://t-dce9377b-lp1.lp1.t.npln.srv.nintendo.net:8905/files/up/"));
+        let mine = name("users/current/things/1");
+        let attach = |uri: &str| {
+            let import = Msg::new().bytes(1, &mine).bytes(2, uri).bytes(3, "image/x");
+            update(&mine, 1).msg(2, &Msg::new().msg(5, &import))
+        };
+        assert_eq!(ask(&d, USER, ugc::COMMIT, &attach(&up)).unwrap_err().0, FAILED_PRECONDITION, "nothing came yet");
+        assert_eq!(d.file(&on(&up), Some(&vec![0; MAX_FILE + 1]), NOW), Err(413));
+        assert_eq!(d.file(&on(&up), Some(b"drawing"), NOW), Ok(vec![]));
+        assert_eq!((d.file(&on(&up), Some(b"drawing"), NOW), d.file(&on(&up), Some(b"other"), NOW)), (Ok(vec![]), Err(409)));
+        assert_eq!((d.file(&on(&up), None, NOW), d.file("up/guess", Some(b"x"), NOW), d.file("x", None, NOW)), (Err(404), Err(404), Err(404)));
+        assert_eq!(ask(&d, OTHER, ugc::COMMIT, &attach(&up)).unwrap_err().0, FAILED_PRECONDITION, "not theirs");
+        assert_eq!(ask(&d, USER, ugc::COMMIT, &attach("https://example.com/files/up/1")).unwrap_err().0, FAILED_PRECONDITION);
+        ask(&d, USER, ugc::COMMIT, &attach(&up)).unwrap();
+
+        let where_ = |user: &str, path| ask(&d, user, path, &Msg::new().bytes(1, name(&format!("users/{USER}/things/1"))));
+        let down = uri(where_(USER, ugc::ISSUE_ATTACHMENT).unwrap());
+        assert_eq!(d.file(&on(&down), None, NOW), Ok(b"drawing".to_vec()));
+        assert_eq!((d.file(&on(&down), None, NOW + LINK_MS), d.file(&on(&down), Some(b"x"), NOW)), (Err(404), Err(404)));
+        assert_eq!(where_(OTHER, ugc::ISSUE_ATTACHMENT).unwrap_err().0, 5);
+        assert_eq!(uri(where_(OTHER, ugc::BULK_ISSUE_ATTACHMENT).unwrap()), "");
+
+        for _ in 0..MAX_UPLOADS_EACH {
+            ask(&d, USER, ugc::ISSUE_UPLOAD, &Msg::new()).unwrap();
+        }
+        assert_eq!(ask(&d, USER, ugc::ISSUE_UPLOAD, &Msg::new()).unwrap_err().0, RESOURCE_EXHAUSTED);
+    }
+}
