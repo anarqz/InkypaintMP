@@ -997,7 +997,7 @@ dependencies = [
 [[package]]
 name = "infinity"
 version = "0.1.0"
-source = "git+https://github.com/InfinityMP/infinity-sdk?rev=010776530639cff92054ad651bb4f305c12b19a4#010776530639cff92054ad651bb4f305c12b19a4"
+source = "git+https://github.com/InfinityMP/infinity-sdk?rev=6205cf753b51c71ddde233211afa53c8fe72b218#6205cf753b51c71ddde233211afa53c8fe72b218"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1235,7 +1235,7 @@ dependencies = [
 [[package]]
 name = "nex"
 version = "0.2.0"
-source = "git+https://github.com/anarqz/nex-protocol?rev=c73e8d70dd138685a1761dc30dc9bba6a10947ed#c73e8d70dd138685a1761dc30dc9bba6a10947ed"
+source = "git+https://github.com/anarqz/nex-protocol?rev=0058f14a6dd21b118988721a35f7e94df15d1c84#0058f14a6dd21b118988721a35f7e94df15d1c84"
 dependencies = [
  "base64 0.22.1",
  "hmac",
@@ -1822,7 +1822,7 @@ dependencies = [
  "config",
  "ed25519-dalek",
  "identity",
- "infinity 0.1.0 (git+https://github.com/InfinityMP/infinity-sdk?rev=010776530639cff92054ad651bb4f305c12b19a4)",
+ "infinity 0.1.0 (git+https://github.com/InfinityMP/infinity-sdk?rev=6205cf753b51c71ddde233211afa53c8fe72b218)",
  "product",
  "rand 0.8.8",
  "reqwest",

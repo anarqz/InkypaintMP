@@ -1,5 +1,10 @@
 # Changelog
 
+## Next
+
+- **The server says who plays on a console**, and the launcher shows it beside the player's name in the lobbies. The patch for the
+  Switch stays as it is; whoever runs a server of their own needs this version.
+
 ## 0.2.0
 
 - **A patch for the Nintendo Switch.** Consoles play on the same servers as PCs, with the same Infinity account and friends. It is for
