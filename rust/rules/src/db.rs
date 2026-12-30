@@ -5,8 +5,12 @@
 //! (`saves` where the server runs).
 //!
 //! What the game sends is kept as it sent it, encoded. Beside it are only the columns the server looks things up by.
-//! Times are milliseconds since 1970. The first start takes over the files of the versions before (`<user>.save` and the
-//! records), and leaves them where they are.
+//! Times are milliseconds since 1970.
+//!
+//! The versions before had a file for each save and record (`<user>.save`). The database takes over every one that it does
+//! not have or that is newer, as it is after a time with an older version of the server, and leaves the files where they
+//! are. One that cannot be read is no reason to call its player new, whose game would then send another save: the player
+//! is refused until it can be ([`Db::left_behind`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -133,9 +137,6 @@ impl Db {
         match all.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
             0 => {
                 all.execute_batch(TABLES)?;
-                if let Some(dir) = &self.dir {
-                    take_over(&all, dir)?;
-                }
                 all.pragma_update(None, "user_version", VERSION)?;
             }
             VERSION => {}
@@ -144,8 +145,21 @@ impl Db {
                 return Err(rusqlite::Error::ToSqlConversionFailure(text.into()));
             }
         }
+        if let Some(dir) = &self.dir {
+            take_over(&all, dir)?;
+        }
         all.commit()?;
         Ok(c)
+    }
+
+    /// Refuses a player of whom the database has no `kind` when there is a file of it: it could not be taken over.
+    pub fn left_behind(&self, user: &str, kind: &str) -> Result<(), Refused> {
+        match &self.dir {
+            Some(dir) if users::is_user_id(user) && dir.join(format!("{user}.{kind}")).try_exists().unwrap_or(true) => {
+                Err(failed(format!("{user}.{kind} is there and could not be read: repair it or move it away, and start again")))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -160,12 +174,16 @@ fn take_over(db: &Transaction, dir: &Path) -> rusqlite::Result<()> {
             warn!(name, "a player's file could not be read: it is not in the database");
             continue;
         };
-        if kind == "save" {
+        taken += if kind == "save" {
             let Ok(save) = SaveRecord::decode(&bytes) else {
                 warn!(name, "a save that is none: it is not in the database");
                 continue;
             };
-            db.execute("INSERT INTO saves VALUES (?1, ?2, ?3, ?4)", params![user, save.data, save.created as i64, save.updated as i64])?;
+            db.execute(
+                "INSERT INTO saves VALUES (?1, ?2, ?3, ?4) ON CONFLICT (user) DO UPDATE
+                 SET data = excluded.data, created = excluded.created, updated = excluded.updated WHERE excluded.updated > updated",
+                params![user, save.data, save.created as i64, save.updated as i64],
+            )?
         } else {
             if value::Fields::decode(&bytes).is_err() {
                 warn!(name, "a record that is none: it is not in the database");
@@ -173,9 +191,12 @@ fn take_over(db: &Transaction, dir: &Path) -> rusqlite::Result<()> {
             }
             let time = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
             let time = time.map_or(0, |t| t.as_millis() as i64);
-            db.execute("INSERT INTO documents VALUES (?1, ?2, ?3, ?4, ?4)", params![record(user, kind), user, bytes, time])?;
-        }
-        taken += 1;
+            db.execute(
+                "INSERT INTO documents VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT (path) DO UPDATE
+                 SET fields = excluded.fields, updated = excluded.updated WHERE excluded.updated > updated",
+                params![record(user, kind), user, bytes, time],
+            )?
+        };
     }
     if taken > 0 {
         info!(files = taken, "the players' files are in the database now; the files stay as they are");
@@ -213,7 +234,7 @@ pub mod tests {
     }
 
     #[test]
-    fn the_files_of_the_versions_before_are_taken_over_once_and_stay() {
+    fn the_files_of_the_versions_before_are_taken_over_and_stay() {
         let dir = Folder::new("take-over");
         let fields = Fields::new().with("PlayerRank", Value::Int(4)).encode();
         let save = SaveRecord::create(&Msg::new().msg(3, &Msg::new().msg(2, &fields)).0, 1_800_000_000.5).unwrap();
@@ -229,9 +250,21 @@ pub mod tests {
             db.with(|t| t.query_row("SELECT data, created FROM saves WHERE user = ?1", [USER], |r| Ok((r.get(0)?, r.get(1)?))).map_err(failed)).unwrap();
         assert_eq!((data, created), (save.data, 1_800_000_000_500));
         assert_eq!((count(&db, "saves"), count(&db, "documents")), (1, 1));
-        db.with(|t| t.execute("DELETE FROM saves", []).map_err(failed)).unwrap();
-        let again = Db::at(dir.0.clone());
-        assert_eq!((count(&again, "saves"), dir.0.join(format!("{USER}.save")).exists()), (0, true), "once");
+        assert!(db.left_behind(OTHER, "save").is_err(), "not a new player");
+        assert!(db.left_behind(OTHER, "VsUserAttribute").is_ok() && dir.0.join(format!("{USER}.save")).exists());
+
+        // What the database has is newer than the file, then the file is: an older server ran in between.
+        let data = |at: u64, n: i64| {
+            let fields = Fields::new().with("PlayerRank", Value::Int(n)).encode().0;
+            SaveRecord { data: fields, created: 1, updated: at }
+        };
+        let kept = || Db::at(dir.0.clone()).with(|t| t.query_row("SELECT data FROM saves WHERE user = ?1", [USER], |r| r.get::<_, Vec<u8>>(0)).map_err(failed)).unwrap();
+        file(format!("{USER}.save"), &data(5, 1).encode("tenants/t", USER));
+        assert_ne!(kept(), data(5, 1).data);
+        let late = data(1_900_000_000_000, 9);
+        file(format!("{USER}.save"), &late.encode("tenants/t", USER));
+        file(format!("{OTHER}.save"), &late.encode("tenants/t", OTHER));
+        assert_eq!((kept(), count(&Db::at(dir.0.clone()), "saves")), (late.data, 2), "and one that was repaired");
     }
 
     #[test]

@@ -9,8 +9,11 @@ license.workspace = true
 product.workspace = true
 lobby.workspace = true
 tracing = "0.1"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 rand = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }   # as the seat server's
+sha2 = "0.10"
 
 [dev-dependencies]
 lobby = { workspace = true, features = ["testkit"] }

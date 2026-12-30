@@ -170,6 +170,10 @@ impl GameRules for Rules {
         }
     }
 
+    fn file_limit(&self, name: &str, now: f64) -> Option<usize> {
+        self.documents.file_limit(name, (now * 1000.0) as u64)
+    }
+
     fn file(&self, name: &str, sent: Option<&[u8]>, now: f64) -> Result<Vec<u8>, u16> {
         self.documents.file(name, sent, (now * 1000.0) as u64)
     }

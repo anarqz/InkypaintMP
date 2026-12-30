@@ -11,32 +11,39 @@
 //!
 //! There is no document anywhere else. A drawing is a post's file: the game asks for an address, sends the file there over
 //! HTTPS, and then commits the post with that address. Another player's game asks where the file is and fetches it.
-//! An address is good for five minutes and cannot be guessed; the server never fetches one itself.
+//! An address is good for five minutes and cannot be guessed; the server never fetches one itself. What it keeps as a
+//! drawing is the picture made anew, so that no other bytes of the sender's reach another player's game.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lobby::ugc::{self, Content, Query, Stored, When, Write};
 use lobby::{code, users, Asked};
+use hmac::{Hmac, Mac};
 use rusqlite::{params, OptionalExtension, Transaction};
+use sha2::Sha256;
 use tracing::info;
 
 use crate::db::{failed, invalid, Db, Refused};
 use crate::{plaza, TENANT};
 
-/// The largest file, and the largest document.
-const MAX_FILE: usize = 256 << 10;
-const MAX_FIELDS: usize = 256 << 10;
-/// What a player can have.
+/// The largest file and the largest document. A drawing is some 4 KiB, its post 3.
+const MAX_FILE: usize = 64 << 10;
+const MAX_FIELDS: usize = 64 << 10;
+/// A post is smaller: the game is given 32 of them in one message.
+const MAX_POST: usize = 16 << 10;
+/// What a player can have, and all of them together, saves included.
 const MAX_DOCUMENTS: i64 = 200;
-const MAX_BYTES: i64 = 8 << 20;
+const MAX_BYTES: i64 = 2 << 20;
+const MAX_DATABASE: i64 = 1 << 30;
+/// The sides of a drawing: 320 by 120, or the other way round.
+const MAX_SIDE: u32 = 320;
 
 /// How long an address is good for, in milliseconds.
 const LINK_MS: u64 = 5 * 60 * 1000;
 /// Files on their way: they are in memory until their commit.
 const MAX_UPLOADS: usize = 128;
 const MAX_UPLOADS_EACH: usize = 8;
-const MAX_DOWNLOADS: usize = 8_192;
 
 /// The host of an address: the tenant's own, which the lobby's certificate covers and the game reaches as the lobby.
 const HOST: &str = "lp1.t.npln.srv.nintendo.net";
@@ -133,18 +140,34 @@ struct Upload {
     body: Option<Vec<u8>>,
 }
 
-#[derive(Debug, Default)]
-struct Links {
-    up: HashMap<String, Upload>,
-    /// The document of the file, and until when.
-    down: HashMap<String, (String, u64)>,
-}
-
 /// The documents of all players.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Documents {
     pub db: Db,
-    links: Arc<Mutex<Links>>,
+    uploads: Arc<Mutex<HashMap<String, Upload>>>,
+    /// Signs the addresses to fetch files from, so that there is no list of them. A new one at every start.
+    key: [u8; 32],
+}
+
+impl Default for Documents {
+    fn default() -> Self {
+        Self::new(Db::default())
+    }
+}
+
+/// The picture of a drawing, made anew from what a player sent.
+fn drawing(sent: &[u8]) -> Result<Vec<u8>, Refused> {
+    use image::{codecs::jpeg, DynamicImage, ImageDecoder};
+    let refused = |_| invalid("a post's file is a JPEG of its drawing");
+    let decoder = jpeg::JpegDecoder::new(std::io::Cursor::new(sent)).map_err(refused)?;
+    let (width, height) = decoder.dimensions();
+    if width > MAX_SIDE || height > MAX_SIDE {
+        return Err(invalid("a post's drawing is too large"));
+    }
+    let picture = DynamicImage::from_decoder(decoder).map_err(refused)?.into_rgb8();
+    let mut out = Vec::new();
+    jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&picture).map_err(refused)?;
+    Ok(out)
 }
 
 fn token() -> String {
@@ -157,11 +180,11 @@ fn address(port: u16, kind: &str, token: &str) -> String {
 
 impl Documents {
     pub fn new(db: Db) -> Self {
-        Self { db, links: Arc::default() }
+        Self { db, uploads: Arc::default(), key: rand::random() }
     }
 
-    fn links(&self) -> MutexGuard<'_, Links> {
-        self.links.lock().unwrap_or_else(PoisonError::into_inner)
+    fn uploads(&self) -> MutexGuard<'_, HashMap<String, Upload>> {
+        self.uploads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The answer to a call about documents, if this is one. `now` in milliseconds.
@@ -221,17 +244,27 @@ impl Documents {
             if documents > MAX_DOCUMENTS || bytes > MAX_BYTES {
                 return Err((RESOURCE_EXHAUSTED, "this player has too much here".into()));
             }
+            let adds = writes.iter().any(|w| !matches!(w, Write::Delete { .. } | Write::Detach { .. }));
+            if adds && self.db_bytes(t)? > MAX_DATABASE {
+                return Err(failed("the database is full: remove posts, or raise MAX_DATABASE"));
+            }
             Ok(results)
         })?;
         // The files are in the database now.
-        let mut links = self.links();
+        let mut uploads = self.uploads();
         for w in &writes {
             if let Write::Attach { content: Content::At(uri), .. } = w {
-                links.up.remove(users::tail(uri));
+                uploads.remove(users::tail(uri));
             }
         }
         info!(user, writes = writes.len(), "documents written");
         Ok(ugc::committed(&results, now))
+    }
+
+    /// How much of the database is in use.
+    fn db_bytes(&self, db: &Transaction) -> Result<i64, Refused> {
+        let sql = "SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size";
+        db.query_row(sql, [], |r| r.get(0)).map_err(failed)
     }
 
     /// One write. Its answer: the values its changes made.
@@ -282,17 +315,14 @@ impl Documents {
                 if body.len() > MAX_FILE || mime.len() > 100 {
                     return Err((RESOURCE_EXHAUSTED, "the file is too large".into()));
                 }
-                // A drawing is a JPEG of 320x120 (2026-12-30), and other players' games would open what is there.
-                if place == Place::Post && !body.starts_with(&[0xff, 0xd8, 0xff]) {
-                    return Err(invalid("a post's file is a JPEG"));
-                }
+                let body = if place == Place::Post { drawing(&body)? } else { body };
                 info!(user, path, mime, bytes = body.len(), "a file for a document");
                 db.execute("INSERT OR REPLACE INTO attachments VALUES (?1, ?2, ?3, ?4)", params![path, mime, body, now as i64]).map_err(failed)?;
                 return Ok(Vec::new());
             }
         };
         let fields = if place == Place::Post { plaza::signed(db, user, asked.name, fields)? } else { fields };
-        if fields.len() > MAX_FIELDS {
+        if fields.len() > if place == Place::Post { MAX_POST } else { MAX_FIELDS } {
             return Err((RESOURCE_EXHAUSTED, "the document is too large".into()));
         }
         // The time of a write always grows: the next one may name it.
@@ -313,21 +343,21 @@ impl Documents {
     /// The file at an address of ours that this player was given.
     fn uploaded(&self, asked: &Asked, uri: &str, now: u64) -> Result<Vec<u8>, Refused> {
         let token = users::tail(uri);
-        let links = self.links();
-        let upload = links.up.get(token).filter(|u| uri == address(asked.port, "up", token) && u.user == asked.user && now < u.until);
+        let uploads = self.uploads();
+        let upload = uploads.get(token).filter(|u| uri == address(asked.port, "up", token) && u.user == asked.user && now < u.until);
         upload.and_then(|u| u.body.clone()).ok_or_else(|| (FAILED_PRECONDITION, "no file came to that address".into()))
     }
 
     fn upload(&self, asked: &Asked, now: u64) -> Result<Vec<u8>, Refused> {
         let user = asked.user;
-        let mut links = self.links();
-        links.up.retain(|_, u| now < u.until);
-        if links.up.len() >= MAX_UPLOADS || links.up.values().filter(|u| u.user == user).count() >= MAX_UPLOADS_EACH {
+        let mut uploads = self.uploads();
+        uploads.retain(|_, u| now < u.until);
+        if uploads.len() >= MAX_UPLOADS || uploads.values().filter(|u| u.user == user).count() >= MAX_UPLOADS_EACH {
             return Err((RESOURCE_EXHAUSTED, "too many files on their way".into()));
         }
         let token = token();
         let uri = address(asked.port, "up", &token);
-        links.up.insert(token, Upload { user: user.to_owned(), until: now + LINK_MS, body: None });
+        uploads.insert(token, Upload { user: user.to_owned(), until: now + LINK_MS, body: None });
         Ok(ugc::address(&uri))
     }
 
@@ -337,29 +367,52 @@ impl Documents {
         let name = ugc::attachment_request(asked.body).map_err(invalid)?;
         let Some((path, place)) = place(&name, user) else { return Ok(None) };
         let there = self.db.with(|t| {
-            let has = t.query_row("SELECT 1 FROM attachments WHERE path = ?1", [&path], |_| Ok(())).optional().map_err(failed)?;
-            Ok(has.is_some() && (place != Place::Post || plaza::may_see(t, &path, user)?))
+            let row = t.query_row("SELECT rowid FROM attachments WHERE path = ?1", [&path], |r| r.get::<_, i64>(0)).optional().map_err(failed)?;
+            Ok(if place != Place::Post || plaza::may_see(t, &path, user)? { row } else { None })
         })?;
-        if !there {
-            return Ok(None);
+        Ok(there.map(|row| {
+            let until = now + LINK_MS;
+            let signed: String = self.signature(row, until, &path).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+            address(asked.port, "down", &format!("{row}-{until}-{signed}"))
+        }))
+    }
+
+    /// Of the address of the file in `row` of the attachments, the one of the document at `path`.
+    fn signature(&self, row: i64, until: u64, path: &str) -> Hmac<Sha256> {
+        Hmac::<Sha256>::new_from_slice(&self.key).expect("any length will do").chain_update(format!("{row} {until} {path}"))
+    }
+
+    /// The file that an address leads to, if we gave it and its time is not over.
+    fn fetched(&self, token: &str, now: u64) -> Option<Result<Vec<u8>, Refused>> {
+        let mut parts = token.splitn(3, '-');
+        let (row, until, signed) = (parts.next()?.parse::<i64>().ok()?, parts.next()?.parse::<u64>().ok()?, parts.next()?);
+        if now >= until || signed.len() != 64 || !signed.is_ascii() {
+            return None;
         }
-        let mut links = self.links();
-        links.down.retain(|_, (_, until)| now < *until);
-        if links.down.len() >= MAX_DOWNLOADS {
-            return Err((RESOURCE_EXHAUSTED, "too many files on their way".into()));
-        }
-        let token = token();
-        let uri = address(asked.port, "down", &token);
-        links.down.insert(token, (path, now + LINK_MS));
-        Ok(Some(uri))
+        let signed: Vec<u8> = (0..64).step_by(2).map(|n| u8::from_str_radix(&signed[n..n + 2], 16)).collect::<Result<_, _>>().ok()?;
+        let found = self.db.with(|t| {
+            let sql = "SELECT path, body FROM attachments WHERE rowid = ?1";
+            t.query_row(sql, [row], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).optional().map_err(failed)
+        });
+        let (path, body) = match found {
+            Ok(found) => found?,
+            Err(e) => return Some(Err(e)),
+        };
+        self.signature(row, until, &path).verify_slice(&signed).ok()?;
+        Some(Ok(body))
+    }
+
+    /// How large a file may be that is sent to an address. `None`: we gave no such address, or its time is over.
+    pub fn file_limit(&self, name: &str, now: u64) -> Option<usize> {
+        self.uploads().get(name.strip_prefix("up/")?).filter(|u| now < u.until).map(|_| MAX_FILE)
     }
 
     /// A file sent to an address, or fetched from one. `Err`: an HTTP status.
     pub fn file(&self, name: &str, sent: Option<&[u8]>, now: u64) -> Result<Vec<u8>, u16> {
         match (name.split_once('/'), sent) {
             (Some(("up", token)), Some(body)) => {
-                let mut links = self.links();
-                let upload = links.up.get_mut(token).filter(|u| now < u.until).ok_or(404u16)?;
+                let mut uploads = self.uploads();
+                let upload = uploads.get_mut(token).filter(|u| now < u.until).ok_or(404u16)?;
                 if body.is_empty() || body.len() > MAX_FILE {
                     return Err(if body.is_empty() { 400 } else { 413 });
                 }
@@ -371,9 +424,7 @@ impl Documents {
                 Ok(Vec::new())
             }
             (Some(("down", token)), None) => {
-                let path = self.links().down.get(token).filter(|(_, until)| now < *until).ok_or(404u16)?.0.clone();
-                let body = self.db.with(|t| t.query_row("SELECT body FROM attachments WHERE path = ?1", [path], |r| r.get(0)).optional().map_err(failed));
-                body.map_err(|_| 503u16)?.ok_or(404)
+                self.fetched(token, now).ok_or(404u16)?.map_err(|_| 503)
             }
             _ => Err(404),
         }
@@ -446,13 +497,26 @@ mod tests {
     }
 
     #[test]
-    fn a_posts_file_is_a_jpeg() {
+    fn a_posts_file_is_a_picture_and_only_that() {
         let d = Documents::default();
         let post = name("services/toyohr/interfaces/canola/picturePosts/11111111-2222-4333-8444-555555555555");
         let with = |file: &[u8]| update(&post, 1).msg(2, &Msg::new().msg(3, &Msg::new().bytes(1, &post).bytes(2, file)));
-        assert_eq!(ask(&d, USER, ugc::COMMIT, &with(b"MZ")).unwrap_err().0, code::INVALID_ARGUMENT);
+        let jpeg = |width: u32, height: u32| {
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut out).encode_image(&image::RgbImage::new(width, height)).unwrap();
+            out
+        };
+        for bad in [b"MZ".to_vec(), vec![0xff, 0xd8, 0xff, 0xe0], jpeg(321, 120)] {
+            assert_eq!(ask(&d, USER, ugc::COMMIT, &with(&bad)).unwrap_err().0, code::INVALID_ARGUMENT);
+        }
         assert!(ask(&d, USER, ugc::GET_DOCUMENT, &Msg::new().bytes(1, &post)).is_err(), "nor the post");
-        ask(&d, USER, ugc::COMMIT, &with(&[0xff, 0xd8, 0xff, 0xe0])).unwrap();
+        ask(&d, USER, ugc::COMMIT, &with(&[jpeg(320, 120), b"something else".to_vec()].concat())).unwrap();
+        let kept: Vec<u8> = d.db.with(|t| t.query_row("SELECT body FROM attachments", [], |r| r.get(0)).map_err(failed)).unwrap();
+        assert!(kept.starts_with(&[0xff, 0xd8, 0xff]) && !kept.windows(9).any(|w| w == b"something"));
+
+        let large = Fields::new().with("x", Value::str("x".repeat(MAX_POST))).encode();
+        let large = Msg::new().msg(2, &Msg::new().msg(1, &Msg::new().msg(1, &Msg::new().bytes(1, &post).msg(2, &large))));
+        assert_eq!(ask(&d, USER, ugc::COMMIT, &large).unwrap_err().0, RESOURCE_EXHAUSTED);
     }
 
     #[test]
@@ -468,6 +532,7 @@ mod tests {
             update(&mine, 1).msg(2, &Msg::new().msg(5, &import))
         };
         assert_eq!(ask(&d, USER, ugc::COMMIT, &attach(&up)).unwrap_err().0, FAILED_PRECONDITION, "nothing came yet");
+        assert_eq!((d.file_limit(&on(&up), NOW), d.file_limit("up/guess", NOW), d.file_limit(&on(&up), NOW + LINK_MS)), (Some(MAX_FILE), None, None));
         assert_eq!(d.file(&on(&up), Some(&vec![0; MAX_FILE + 1]), NOW), Err(413));
         assert_eq!(d.file(&on(&up), Some(b"drawing"), NOW), Ok(vec![]));
         assert_eq!((d.file(&on(&up), Some(b"drawing"), NOW), d.file(&on(&up), Some(b"other"), NOW)), (Ok(vec![]), Err(409)));
@@ -479,6 +544,11 @@ mod tests {
         let where_ = |user: &str, path| ask(&d, user, path, &Msg::new().bytes(1, name(&format!("users/{USER}/things/1"))));
         let down = uri(where_(USER, ugc::ISSUE_ATTACHMENT).unwrap());
         assert_eq!(d.file(&on(&down), None, NOW), Ok(b"drawing".to_vec()));
+        let later = on(&down).replace(&(NOW + LINK_MS).to_string(), &(NOW + 9 * LINK_MS).to_string());
+        assert_eq!((d.file(&later, None, NOW), Documents::new(d.db.clone()).file(&on(&down), None, NOW)), (Err(404), Err(404)), "not as we signed it");
+        for bad in ["down/", "down/1", "down/1-2-3", "down/1-99999999999999-é"] {
+            assert_eq!(d.file(bad, None, NOW), Err(404));
+        }
         assert_eq!((d.file(&on(&down), None, NOW + LINK_MS), d.file(&on(&down), Some(b"x"), NOW)), (Err(404), Err(404)));
         assert_eq!(where_(OTHER, ugc::ISSUE_ATTACHMENT).unwrap_err().0, 5);
         assert_eq!(uri(where_(OTHER, ugc::BULK_ISSUE_ATTACHMENT).unwrap()), "");

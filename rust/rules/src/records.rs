@@ -92,9 +92,13 @@ fn kind(coop: bool) -> &'static str {
 /// The answer to a first record `{1 attributes, 2 document}`. `now` in milliseconds.
 pub fn first(db: &Db, user: &str, body: &[u8], now: u64) -> Answer {
     let asked = toyohr::first_record(body).map_err(invalid)?;
-    let path = db::record(user, kind(asked.coop));
+    let kind = kind(asked.coop);
+    let path = db::record(user, kind);
     let record = db.with(|t| {
         let kept: Option<Vec<u8>> = t.query_row("SELECT fields FROM documents WHERE path = ?1", [&path], |r| r.get(0)).optional().map_err(failed)?;
+        if kept.is_none() {
+            db.left_behind(user, kind)?;
+        }
         let record = begun(&asked, kept.map(|k| Fields::decode(&k)).transpose().map_err(failed)?.unwrap_or_default());
         t.execute(
             "INSERT INTO documents VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT (path) DO UPDATE SET fields = excluded.fields, updated = excluded.updated",

@@ -64,7 +64,11 @@ impl Saves {
         let save = db.query_row("SELECT data, created, updated FROM saves WHERE user = ?1", [user], |r| {
             Ok(SaveRecord { data: r.get(0)?, created: r.get::<_, i64>(1)? as u64, updated: r.get::<_, i64>(2)? as u64 })
         });
-        save.optional().map_err(failed)
+        let save = save.optional().map_err(failed)?;
+        if save.is_none() {
+            self.db.left_behind(user, "save")?;
+        }
+        Ok(save)
     }
 
     fn keep(&self, db: &Transaction, user: &str, save: &SaveRecord) -> Result<(), Refused> {

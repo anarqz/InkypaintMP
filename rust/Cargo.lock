@@ -1034,10 +1034,13 @@ dependencies = [
 name = "inkypaintmp-rules"
 version = "0.2.0"
 dependencies = [
+ "hmac",
+ "image",
  "lobby",
  "product",
  "rand 0.8.8",
  "rusqlite",
+ "sha2",
  "tracing",
 ]
 
