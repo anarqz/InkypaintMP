@@ -21,7 +21,7 @@ use lobby::ugc::{self, Content, Query, Stored, When, Write};
 use lobby::{code, users, Asked};
 use hmac::{Hmac, Mac};
 use rusqlite::{params, OptionalExtension, Transaction};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tracing::info;
 
 use crate::db::{failed, invalid, Db, Refused};
@@ -167,11 +167,23 @@ fn drawing(sent: &[u8]) -> Result<Vec<u8>, Refused> {
     let picture = DynamicImage::from_decoder(decoder).map_err(refused)?.into_rgb8();
     let mut out = Vec::new();
     jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&picture).map_err(refused)?;
+    if out.len() > MAX_FILE {
+        return Err((RESOURCE_EXHAUSTED, "the file is too large".into()));
+    }
     Ok(out)
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn token() -> String {
-    rand::random::<[u8; 32]>().iter().map(|b| format!("{b:02x}")).collect()
+    hex(&rand::random::<[u8; 32]>())
+}
+
+/// What tells one path from another in an address, without saying it.
+fn mark(path: &str) -> String {
+    hex(&Sha256::digest(path)[..8])
 }
 
 fn address(port: u16, kind: &str, token: &str) -> String {
@@ -230,18 +242,18 @@ impl Documents {
     fn commit(&self, asked: &Asked, now: u64) -> Result<Vec<u8>, Refused> {
         let user = asked.user;
         let writes = ugc::commit(asked.body).map_err(invalid)?;
+        let has = |t: &Transaction| -> Result<(i64, i64), Refused> {
+            let sql = "SELECT count(*), coalesce(sum(length(d.fields) + coalesce(length(a.body), 0)), 0)
+                       FROM documents d LEFT JOIN attachments a ON a.path = d.path WHERE d.owner = ?1";
+            t.query_row(sql, [user], |r| Ok((r.get(0)?, r.get(1)?))).map_err(failed)
+        };
         let results = self.db.with(|t| {
+            let before = has(t)?;
             let results = writes.iter().map(|w| self.write(t, asked, w, now)).collect::<Result<Vec<_>, _>>()?;
             plaza::make_room(t, user)?;
-            let (documents, bytes): (i64, i64) = t
-                .query_row(
-                    "SELECT count(*), coalesce(sum(length(d.fields) + coalesce(length(a.body), 0)), 0)
-                     FROM documents d LEFT JOIN attachments a ON a.path = d.path WHERE d.owner = ?1",
-                    [user],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .map_err(failed)?;
-            if documents > MAX_DOCUMENTS || bytes > MAX_BYTES {
+            let (documents, bytes) = has(t)?;
+            // Who has too much already, from a time with other limits, may still have less.
+            if (documents > MAX_DOCUMENTS && documents > before.0) || (bytes > MAX_BYTES && bytes > before.1) {
                 return Err((RESOURCE_EXHAUSTED, "this player has too much here".into()));
             }
             let adds = writes.iter().any(|w| !matches!(w, Write::Delete { .. } | Write::Detach { .. }));
@@ -289,6 +301,7 @@ impl Documents {
             _ => Ok(()),
         };
         let fields = old.map(|(_, f, _)| f).unwrap_or_default();
+        let had = fields.len();
         let (fields, values) = match write {
             Write::Update { fields: new, mask, when, .. } => {
                 holds(when, updated)?;
@@ -306,8 +319,8 @@ impl Documents {
             }
             Write::Attach { content, mime, when, .. } => {
                 updated.ok_or_else(none)?;
-                let had = db.query_row("SELECT created FROM attachments WHERE path = ?1", [&path], |r| r.get::<_, i64>(0)).optional();
-                holds(when, had.map_err(failed)?.map(|c| c as u64))?;
+                let there = db.query_row("SELECT created FROM attachments WHERE path = ?1", [&path], |r| r.get::<_, i64>(0)).optional();
+                holds(when, there.map_err(failed)?.map(|c| c as u64))?;
                 let body = match content {
                     Content::Here(b) => b.clone(),
                     Content::At(uri) => self.uploaded(asked, uri, now)?,
@@ -322,7 +335,8 @@ impl Documents {
             }
         };
         let fields = if place == Place::Post { plaza::signed(db, user, asked.name, fields)? } else { fields };
-        if fields.len() > if place == Place::Post { MAX_POST } else { MAX_FIELDS } {
+        let most = if place == Place::Post { MAX_POST } else { MAX_FIELDS };
+        if fields.len() > most && fields.len() >= had {
             return Err((RESOURCE_EXHAUSTED, "the document is too large".into()));
         }
         // The time of a write always grows: the next one may name it.
@@ -372,24 +386,31 @@ impl Documents {
         })?;
         Ok(there.map(|row| {
             let until = now + LINK_MS;
-            let signed: String = self.signature(row, until, &path).finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
-            address(asked.port, "down", &format!("{row}-{until}-{signed}"))
+            let file = format!("{row}-{until}-{}", mark(&path));
+            let signed = hex(&self.signature(&file).finalize().into_bytes());
+            address(asked.port, "down", &format!("{file}-{signed}"))
         }))
     }
 
-    /// Of the address of the file in `row` of the attachments, the one of the document at `path`.
-    fn signature(&self, row: i64, until: u64, path: &str) -> Hmac<Sha256> {
-        Hmac::<Sha256>::new_from_slice(&self.key).expect("any length will do").chain_update(format!("{row} {until} {path}"))
+    /// Of an address to fetch from: `<row of the attachments>-<until when>-<mark of the document's path>`.
+    fn signature(&self, file: &str) -> Hmac<Sha256> {
+        Hmac::<Sha256>::new_from_slice(&self.key).expect("any length will do").chain_update(file)
     }
 
     /// The file that an address leads to, if we gave it and its time is not over.
     fn fetched(&self, token: &str, now: u64) -> Option<Result<Vec<u8>, Refused>> {
-        let mut parts = token.splitn(3, '-');
-        let (row, until, signed) = (parts.next()?.parse::<i64>().ok()?, parts.next()?.parse::<u64>().ok()?, parts.next()?);
-        if now >= until || signed.len() != 64 || !signed.is_ascii() {
+        // Anybody can ask, so nothing is looked up before the signature is ours.
+        let (file, signed) = token.rsplit_once('-')?;
+        if signed.len() != 64 || !signed.is_ascii() {
             return None;
         }
         let signed: Vec<u8> = (0..64).step_by(2).map(|n| u8::from_str_radix(&signed[n..n + 2], 16)).collect::<Result<_, _>>().ok()?;
+        self.signature(file).verify_slice(&signed).ok()?;
+        let mut parts = file.splitn(3, '-');
+        let (row, until, of) = (parts.next()?.parse::<i64>().ok()?, parts.next()?.parse::<u64>().ok()?, parts.next()?);
+        if now >= until {
+            return None;
+        }
         let found = self.db.with(|t| {
             let sql = "SELECT path, body FROM attachments WHERE rowid = ?1";
             t.query_row(sql, [row], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).optional().map_err(failed)
@@ -398,8 +419,8 @@ impl Documents {
             Ok(found) => found?,
             Err(e) => return Some(Err(e)),
         };
-        self.signature(row, until, &path).verify_slice(&signed).ok()?;
-        Some(Ok(body))
+        // The row can be another document's by now.
+        (mark(&path) == of).then_some(Ok(body))
     }
 
     /// How large a file may be that is sent to an address. `None`: we gave no such address, or its time is over.
@@ -497,6 +518,23 @@ mod tests {
     }
 
     #[test]
+    fn who_has_too_much_may_have_less() {
+        let d = Documents::default();
+        let mine = name("users/current/things/1");
+        ask(&d, USER, ugc::COMMIT, &update(&mine, 1)).unwrap();
+        let with = |size: usize| {
+            let doc = Msg::new().bytes(1, &mine).msg(2, &Fields::new().with("x", Value::str("x".repeat(size))).encode());
+            Msg::new().msg(2, &Msg::new().msg(1, &Msg::new().msg(1, &doc)))
+        };
+        let large = Fields::new().with("x", Value::str("x".repeat(3 << 20))).encode().0;
+        d.db.with(|t| t.execute("UPDATE documents SET fields = ?1", [large]).map_err(failed)).unwrap();
+        assert_eq!(ask(&d, USER, ugc::COMMIT, &with(4 << 20)).unwrap_err().0, RESOURCE_EXHAUSTED);
+        ask(&d, USER, ugc::COMMIT, &with(5 << 19)).unwrap();
+        assert_eq!(ask(&d, USER, ugc::COMMIT, &with(5 << 19)).unwrap_err().0, RESOURCE_EXHAUSTED, "no less");
+        ask(&d, USER, ugc::COMMIT, &with(10)).unwrap();
+    }
+
+    #[test]
     fn a_posts_file_is_a_picture_and_only_that() {
         let d = Documents::default();
         let post = name("services/toyohr/interfaces/canola/picturePosts/11111111-2222-4333-8444-555555555555");
@@ -506,6 +544,11 @@ mod tests {
             image::codecs::jpeg::JpegEncoder::new(&mut out).encode_image(&image::RgbImage::new(width, height)).unwrap();
             out
         };
+        // A line, with the frame, the 4:2:0 sampling and the Huffman tables of the game's own drawings (2026-12-30).
+        let games = include_bytes!("../tests/drawing.jpg");
+        let made = image::load_from_memory(&drawing(games).unwrap()).unwrap().into_luma8();
+        assert_eq!((made.dimensions(), made.get_pixel(160, 60).0[0] < 60, made.get_pixel(20, 20).0[0] > 200), ((320, 120), true, true));
+
         for bad in [b"MZ".to_vec(), vec![0xff, 0xd8, 0xff, 0xe0], jpeg(321, 120)] {
             assert_eq!(ask(&d, USER, ugc::COMMIT, &with(&bad)).unwrap_err().0, code::INVALID_ARGUMENT);
         }
@@ -557,5 +600,10 @@ mod tests {
             ask(&d, USER, ugc::ISSUE_UPLOAD, &Msg::new()).unwrap();
         }
         assert_eq!(ask(&d, USER, ugc::ISSUE_UPLOAD, &Msg::new()).unwrap_err().0, RESOURCE_EXHAUSTED);
+
+        // The file's row is another document's in the end.
+        let moved = "PRAGMA defer_foreign_keys = ON; UPDATE documents SET path = path || '9'; UPDATE attachments SET path = path || '9'";
+        d.db.with(|t| t.execute_batch(moved).map_err(failed)).unwrap();
+        assert_eq!(d.file(&on(&down), None, NOW), Err(404));
     }
 }

@@ -9,16 +9,19 @@
 //!
 //! The versions before had a file for each save and record (`<user>.save`). The database takes over every one that it does
 //! not have or that is newer, as it is after a time with an older version of the server, and leaves the files where they
-//! are. One that cannot be read is no reason to call its player new, whose game would then send another save: the player
+//! are. A save says when it was written. A record does not: its file is taken again only when its content is another one
+//! too, so that a copy put back with a new time changes nothing. One that cannot be read is no reason to call its player new, whose game would then send another save: the player
 //! is refused until it can be ([`Db::left_behind`]).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use lobby::toyohr::SaveRecord;
 use lobby::{users, value};
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 pub const FILE: &str = "inkypaintmp.db";
@@ -63,6 +66,9 @@ const TABLES: &str = "
     CREATE TABLE blocked (user TEXT PRIMARY KEY, at INTEGER NOT NULL) STRICT;
 ";
 
+/// What was in a record's file when it was taken over. Not one of [`TABLES`]: the first version had none.
+const TAKEN: &str = "CREATE TABLE IF NOT EXISTS taken (file TEXT PRIMARY KEY, sha256 BLOB NOT NULL) STRICT";
+
 /// The records that were files, by the end of their names.
 const RECORDS: [&str; 2] = ["VsUserAttribute", "CoopUserAttribute"];
 
@@ -86,13 +92,15 @@ pub struct Db {
     /// `None`: in memory.
     dir: Option<PathBuf>,
     open: Arc<Mutex<Option<Connection>>>,
+    /// The files that the log has named already as left behind.
+    named: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Default for Db {
     /// The server's. A test's is in memory.
     fn default() -> Self {
         if cfg!(test) {
-            return Self { dir: None, open: Arc::default() };
+            return Self { dir: None, open: Arc::default(), named: Arc::default() };
         }
         Self::at(std::env::var_os(crate::PRODUCT.env("SAVES")).map_or_else(|| "saves".into(), PathBuf::from))
     }
@@ -100,7 +108,7 @@ impl Default for Db {
 
 impl Db {
     pub fn at(dir: PathBuf) -> Self {
-        Self { dir: Some(dir), open: Arc::default() }
+        Self { dir: Some(dir), open: Arc::default(), named: Arc::default() }
     }
 
     /// The database's file, if it is in one.
@@ -145,6 +153,7 @@ impl Db {
                 return Err(rusqlite::Error::ToSqlConversionFailure(text.into()));
             }
         }
+        all.execute_batch(TAKEN)?;
         if let Some(dir) = &self.dir {
             take_over(&all, dir)?;
         }
@@ -154,13 +163,23 @@ impl Db {
 
     /// Refuses a player of whom the database has no `kind` when there is a file of it: it could not be taken over.
     pub fn left_behind(&self, user: &str, kind: &str) -> Result<(), Refused> {
-        match &self.dir {
-            Some(dir) if users::is_user_id(user) && dir.join(format!("{user}.{kind}")).try_exists().unwrap_or(true) => {
-                Err(failed(format!("{user}.{kind} is there and could not be read: repair it or move it away, and start again")))
-            }
-            _ => Ok(()),
+        let Some(dir) = self.dir.as_ref().filter(|_| users::is_user_id(user)) else { return Ok(()) };
+        let file = format!("{user}.{kind}");
+        if !dir.join(&file).try_exists().unwrap_or(true) {
+            return Ok(());
         }
+        let file = short(&file);
+        if self.named.lock().unwrap_or_else(PoisonError::into_inner).insert(file.clone()) {
+            warn!(file, "a player is refused: their file could not be read. Move it away, or repair it and start the server again");
+        }
+        Err((14, "not available now".into()))
     }
+}
+
+/// The name of a player's file for the log: enough of it to find it, and not the whole id.
+fn short(file: &str) -> String {
+    let (user, kind) = file.split_once('.').unwrap_or((file, ""));
+    format!("{}*.{kind}", user.get(..8).unwrap_or(user))
 }
 
 /// The players' files of the versions before the database.
@@ -171,12 +190,12 @@ fn take_over(db: &Transaction, dir: &Path) -> rusqlite::Result<()> {
         let name = file.file_name().to_string_lossy().into_owned();
         let Some((user, kind)) = name.split_once('.').filter(|(u, k)| users::is_user_id(u) && (*k == "save" || RECORDS.contains(k))) else { continue };
         let Ok(bytes) = std::fs::read(file.path()) else {
-            warn!(name, "a player's file could not be read: it is not in the database");
+            warn!(file = short(&name), "a player's file could not be read: it is not in the database");
             continue;
         };
         taken += if kind == "save" {
             let Ok(save) = SaveRecord::decode(&bytes) else {
-                warn!(name, "a save that is none: it is not in the database");
+                warn!(file = short(&name), "a save that is none: it is not in the database");
                 continue;
             };
             db.execute(
@@ -186,9 +205,14 @@ fn take_over(db: &Transaction, dir: &Path) -> rusqlite::Result<()> {
             )?
         } else {
             if value::Fields::decode(&bytes).is_err() {
-                warn!(name, "a record that is none: it is not in the database");
+                warn!(file = short(&name), "a record that is none: it is not in the database");
                 continue;
             }
+            let hash = Sha256::digest(&bytes).to_vec();
+            if db.query_row("SELECT 1 FROM taken WHERE file = ?1 AND sha256 = ?2", params![name, hash], |_| Ok(())).optional()?.is_some() {
+                continue;
+            }
+            db.execute("INSERT OR REPLACE INTO taken VALUES (?1, ?2)", params![name, hash])?;
             let time = file.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
             let time = time.map_or(0, |t| t.as_millis() as i64);
             db.execute(
@@ -265,6 +289,30 @@ pub mod tests {
         file(format!("{USER}.save"), &late.encode("tenants/t", USER));
         file(format!("{OTHER}.save"), &late.encode("tenants/t", OTHER));
         assert_eq!((kept(), count(&Db::at(dir.0.clone()), "saves")), (late.data, 2), "and one that was repaired");
+    }
+
+    #[test]
+    fn a_records_file_put_back_with_a_new_time_changes_nothing() {
+        let dir = Folder::new("put-back");
+        let rank = |n: i64| Fields::new().with("udemae", Value::Int(n)).encode().0;
+        let name = format!("{USER}.VsUserAttribute");
+        let file = |bytes: &[u8]| {
+            std::fs::write(dir.0.join(&name), bytes).unwrap();
+            let later = std::time::SystemTime::now() + Duration::from_secs(3_600);
+            std::fs::File::options().write(true).open(dir.0.join(&name)).unwrap().set_modified(later).unwrap();
+        };
+        let kept = || {
+            let sql = "SELECT fields FROM documents WHERE path = ?1";
+            Db::at(dir.0.clone()).with(|t| t.query_row(sql, [record(USER, "VsUserAttribute")], |r| r.get::<_, Vec<u8>>(0)).map_err(failed)).unwrap()
+        };
+        std::fs::write(dir.0.join(&name), rank(1)).unwrap();
+        assert_eq!(kept(), rank(1));
+        Db::at(dir.0.clone()).with(|t| t.execute("UPDATE documents SET fields = ?1", [rank(2)]).map_err(failed)).unwrap();
+        file(&rank(1));
+        assert_eq!(kept(), rank(2), "the same file");
+        file(&rank(3));
+        assert_eq!(kept(), rank(3), "written by an older server");
+        assert_eq!(short(&name), "9f3cac10*.VsUserAttribute");
     }
 
     #[test]
