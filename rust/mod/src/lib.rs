@@ -31,7 +31,7 @@ const NEWS: [&str; 4] = ["us-default", "eu-default", "jp-default", "ap-default"]
 fn make_news(folder: &Path) -> std::io::Result<()> {
     for region in NEWS {
         std::fs::create_dir_all(folder.join(region))?;
-        std::fs::write(folder.join(region).join("none.txt"), "no news\n")?;
+        std::fs::write(folder.join(region).join(delivery::OWN), "no news\n")?;
     }
     Ok(())
 }

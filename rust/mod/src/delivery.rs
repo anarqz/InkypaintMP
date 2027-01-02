@@ -10,8 +10,9 @@
 //! the folder has none of that content, checked against its SHA-256, and put in place whole.
 //!
 //! The folder holds what the server the player plays on delivers, and nothing else: after a list (or a 404, nothing),
-//! the files and folders the list does not name go, so another server's news never stays. The files at the folder's
-//! top are the mod's own (`none.txt`) and stay. A server gets [`MAX_TOTAL`] of the player's disk at most.
+//! the files and folders the list does not name go, so another server's news never stays. The mod's own files stay:
+//! [`OWN`] in each region's folder, which the game needs to find, and anything at the folder's top. A server gets
+//! [`MAX_TOTAL`] of the player's disk at most.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,8 @@ const MAX_FOLDERS: usize = 64;
 const MAX_FILES: usize = 512;
 const MAX_FILE: u64 = 16 << 20;
 pub const MAX_TOTAL: u64 = 256 << 20;
+/// The file the mod puts in each region's folder (`us-default/none.txt`): the game wants one there.
+pub const OWN: &str = "none.txt";
 /// How long a file may take to come.
 const FILE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -91,7 +94,7 @@ fn put(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Takes away what is in `folder`'s folders but not in `keep` (`(directory, file)`), and the folders left empty. The
-/// files at its top stay. Links are taken away, never followed.
+/// mod's own files ([`OWN`], and the files at its top) stay. Links are taken away, never followed.
 fn prune(folder: &Path, keep: &HashSet<(String, String)>, known: &mut Known) {
     let Ok(dirs) = std::fs::read_dir(folder) else { return };
     for dir in dirs.flatten() {
@@ -108,7 +111,7 @@ fn prune(folder: &Path, keep: &HashSet<(String, String)>, known: &mut Known) {
         for file in std::fs::read_dir(&path).into_iter().flatten().flatten() {
             let f = file.file_name().to_string_lossy().into_owned();
             let is_dir = file.file_type().is_ok_and(|t| t.is_dir());
-            if !is_dir && keep.contains(&(name.clone(), f)) {
+            if !is_dir && (f == OWN || keep.contains(&(name.clone(), f))) {
                 left += 1;
                 continue;
             }
@@ -204,16 +207,22 @@ mod tests {
     #[test]
     fn what_the_server_no_longer_delivers_goes_and_the_mods_own_files_stay() {
         let dir = std::env::temp_dir().join(format!("inkypaintmp-prune-{}", std::process::id()));
-        put(&dir.join("none.txt"), b"mine").unwrap();
+        put(&dir.join("top.txt"), b"mine").unwrap();
+        put(&dir.join("eu-default").join(OWN), b"no news").unwrap();
+        put(&dir.join("us-default").join(OWN), b"no news").unwrap();
         put(&dir.join("us-default").join("news.bin"), b"kept").unwrap();
         put(&dir.join("us-default").join("old.bin"), b"gone").unwrap();
         put(&dir.join("other-server").join("pack.bin"), b"gone").unwrap();
         let keep = HashSet::from([("us-default".to_owned(), "news.bin".to_owned())]);
         prune(&dir, &keep, &mut Known::new());
-        assert!(dir.join("none.txt").exists() && dir.join("us-default").join("news.bin").exists());
+        assert!(dir.join("top.txt").exists() && dir.join("us-default").join("news.bin").exists());
         assert!(!dir.join("us-default").join("old.bin").exists() && !dir.join("other-server").exists());
         prune(&dir, &HashSet::new(), &mut Known::new());
-        assert!(dir.join("none.txt").exists() && !dir.join("us-default").exists(), "a server that delivers nothing");
+        assert!(!dir.join("us-default").join("news.bin").exists(), "a server that delivers nothing");
+        for region in ["us-default", "eu-default"] {
+            assert!(dir.join(region).join(OWN).exists(), "the game needs a file in {region}");
+        }
+        assert!(dir.join("top.txt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
