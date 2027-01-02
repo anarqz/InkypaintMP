@@ -5,7 +5,8 @@
 //! where the launcher was told to go. There is none of ours to fall back to.
 
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use infinity::http::{Http, Method, Reply, QUICK};
@@ -38,6 +39,8 @@ const NO_FRIENDS: Duration = Duration::from_secs(10);
 const PASS_SECS: u64 = 540;
 /// What Inkypaint's launcher reads to show this server in its overlay, beside the mod's settings.
 const HANDOFF: &str = "inkypaintmp-online.json";
+/// How often what the server delivers is fetched again.
+const DELIVERY_EVERY: Duration = Duration::from_secs(600);
 
 /// A server's address as passes name it. None: not one.
 pub fn server_address(text: &str) -> Option<String> {
@@ -74,6 +77,8 @@ struct Work<'a> {
     /// What the player was last told, to say it only once.
     told: String,
     since: Instant,
+    /// When what the server delivers was last fetched.
+    delivered: Option<Instant>,
 }
 
 pub struct Seat {
@@ -82,6 +87,8 @@ pub struct Seat {
     shown: Mutex<Shown>,
     ending: Mutex<Ending>,
     moved: Condvar,
+    /// What the server delivers is being fetched.
+    delivering: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -92,7 +99,7 @@ struct Ending {
 
 impl Seat {
     pub fn new(host: Host, folder: PathBuf) -> Seat {
-        Seat { host, folder, shown: Mutex::default(), ending: Mutex::default(), moved: Condvar::new() }
+        Seat { host, folder, shown: Mutex::default(), ending: Mutex::default(), moved: Condvar::new(), delivering: Arc::default() }
     }
 
     pub fn shown(&self) -> MutexGuard<'_, Shown> {
@@ -132,7 +139,7 @@ impl Seat {
         let now = Instant::now();
         let (server, told) = (String::new(), String::new());
         let mut w =
-            Work { inf, http: Http::default(), play: None, server, held: None, next: now, wait: FIRST_WAIT, told, since: now };
+            Work { inf, http: Http::default(), play: None, server, held: None, next: now, wait: FIRST_WAIT, told, since: now, delivered: None };
         while !self.rest() {
             self.events(&mut w);
             self.look(&mut w);
@@ -267,6 +274,7 @@ impl Seat {
         w.held = Some(Held { url: format!("{}/seat/v1/sessions/{id}", w.server), key, name, renew: Instant::now() + RENEW });
         w.wait = FIRST_WAIT;
         self.hand_off(&w.server, Some(&pass));
+        self.deliver(w, &pass);
         self.seated(w, &r.body)
     }
 
@@ -334,18 +342,43 @@ impl Seat {
     /// Shows the server that the player is still who they were: it reads their friends with it.
     fn renew(&self, w: &mut Work) {
         let Some(h) = w.held.as_mut().filter(|h| Instant::now() >= h.renew) else { return };
-        let done = match w.inf.server_pass(&w.server) {
+        let (done, pass) = match w.inf.server_pass(&w.server) {
             Got::Wait => return,
-            Got::Failed(..) => false,
+            Got::Failed(..) => (false, None),
             Got::Pass(pass) => {
                 let (body, bearer) = (json!({"identityToken": pass}).to_string(), format!("Bearer {}", h.key));
                 let to = format!("{}/identity", h.url);
                 let done = w.http.send(Method::Put, &to, &[("Authorization", &bearer)], Some(body.as_bytes()), QUICK).is_ok_and(|r| r.ok());
-                self.hand_off(&w.server, Some(&pass));
-                done
+                (done, Some(pass))
             }
         };
         h.renew = Instant::now() + if done { RENEW } else { RENEW_AGAIN };
+        if let Some(pass) = pass {
+            self.hand_off(&w.server, Some(&pass));
+            self.deliver(w, &pass);
+        }
+    }
+
+    /// Fetches what the server delivers into the game's delivery folder ([`crate::delivery`]), on a thread of its own
+    /// so that the seat never waits for it, and at most every [`DELIVERY_EVERY`].
+    fn deliver(&self, w: &mut Work, pass: &str) {
+        if w.delivered.is_some_and(|at| at.elapsed() < DELIVERY_EVERY) || self.delivering.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        w.delivered = Some(Instant::now());
+        let (http, server, pass, folder, host, busy) =
+            (w.http.clone(), w.server.clone(), pass.to_owned(), self.folder.join("news"), self.host, self.delivering.clone());
+        let started = std::thread::Builder::new().name("inkypaintmp-delivery".into()).spawn(move || {
+            match crate::delivery::fetch(&http, &server, &pass, &folder) {
+                Ok(0) => {}
+                Ok(n) => host.log(&format!("delivery cache: {n} new files from {server}")),
+                Err(e) => host.log(&format!("delivery cache of {server}: {e}")),
+            }
+            busy.store(false, Ordering::Release);
+        });
+        if started.is_err() {
+            self.delivering.store(false, Ordering::Release);
+        }
     }
 
     /// Tells Inkypaint's launcher where the player plays and with which pass, so that its overlay shows that server's

@@ -1027,6 +1027,7 @@ dependencies = [
  "lobby",
  "product",
  "serde_json",
+ "sha2",
  "uuid",
 ]
 

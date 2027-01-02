@@ -5,10 +5,12 @@
 //! behind every one of the console's host names, and sees the player's Infinity friends as the console's.
 //!
 //! - [`abi`]: the runtime's plugin API;
+//! - [`delivery`]: what the server delivers to the game, fetched into its delivery folder;
 //! - [`seat`]: the thread that signs in, takes the seat and keeps it;
 //! - [`shown`]: what the game is told, at once and from what is known.
 
 mod abi;
+mod delivery;
 mod seat;
 mod shown;
 
