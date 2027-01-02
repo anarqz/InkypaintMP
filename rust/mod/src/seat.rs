@@ -34,6 +34,10 @@ const FIRST_WAIT: Duration = Duration::from_secs(5);
 const LONGEST_WAIT: Duration = Duration::from_secs(120);
 /// An empty friend list may be one that has not come yet: it is believed after this long.
 const NO_FRIENDS: Duration = Duration::from_secs(10);
+/// How long a pass for the server is good for, less a margin: Infinity makes them out for ten minutes.
+const PASS_SECS: u64 = 540;
+/// What Inkypaint's launcher reads to show this server in its overlay, beside the mod's settings.
+const HANDOFF: &str = "inkypaintmp-online.json";
 
 /// A server's address as passes name it. None: not one.
 pub fn server_address(text: &str) -> Option<String> {
@@ -262,6 +266,7 @@ impl Seat {
         }
         w.held = Some(Held { url: format!("{}/seat/v1/sessions/{id}", w.server), key, name, renew: Instant::now() + RENEW });
         w.wait = FIRST_WAIT;
+        self.hand_off(&w.server, Some(&pass));
         self.seated(w, &r.body)
     }
 
@@ -335,14 +340,34 @@ impl Seat {
             Got::Pass(pass) => {
                 let (body, bearer) = (json!({"identityToken": pass}).to_string(), format!("Bearer {}", h.key));
                 let to = format!("{}/identity", h.url);
-                w.http.send(Method::Put, &to, &[("Authorization", &bearer)], Some(body.as_bytes()), QUICK).is_ok_and(|r| r.ok())
+                let done = w.http.send(Method::Put, &to, &[("Authorization", &bearer)], Some(body.as_bytes()), QUICK).is_ok_and(|r| r.ok());
+                self.hand_off(&w.server, Some(&pass));
+                done
             }
         };
         h.renew = Instant::now() + if done { RENEW } else { RENEW_AGAIN };
     }
 
+    /// Tells Inkypaint's launcher where the player plays and with which pass, so that its overlay shows that server's
+    /// matchmaking, friends and festivals (the server's `web` pages): `{data}/mod-settings/inkypaintmp-online.json`.
+    /// The pass is good for this server alone, for minutes, and the file is the player's own. `None` takes it away.
+    fn hand_off(&self, server: &str, pass: Option<&str>) {
+        let Some(data) = self.folder.parent() else { return };
+        let file = data.join("mod-settings").join(HANDOFF);
+        let Some(pass) = pass else {
+            let _ = std::fs::remove_file(&file);
+            return;
+        };
+        let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+        let text = json!({"server": server, "token": pass, "expires": now + PASS_SECS, "pid": std::process::id()}).to_string();
+        if let Err(e) = write_private(&file, text.as_bytes()) {
+            self.host.log(&format!("{}: {e}", file.display()));
+        }
+    }
+
     fn leave(&self, w: &mut Work) {
         self.shown().forget_seat();
+        self.hand_off(&w.server, None);
         let Some(h) = w.held.take() else { return };
         w.inf.playing_on(None);
         let bearer = format!("Bearer {}", h.key);
@@ -350,9 +375,40 @@ impl Seat {
     }
 }
 
+/// Writes a file whole, readable by its owner alone where the system says so: into another one first, then in its place.
+fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let part = file.with_extension("part");
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut out = o.open(&part)?;
+    out.write_all(bytes)?;
+    out.sync_all()?;
+    drop(out);
+    std::fs::rename(&part, file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_file_is_written_whole() {
+        let dir = std::env::temp_dir().join(format!("inkypaintmp-handoff-{}", std::process::id()));
+        let file = dir.join("mod-settings").join(HANDOFF);
+        write_private(&file, b"{\"a\":1}").unwrap();
+        write_private(&file, b"{\"a\":2}").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"a\":2}");
+        assert!(!file.with_extension("part").exists());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_servers_address_is_https_but_on_this_computer() {
