@@ -65,13 +65,21 @@ const FILES_AT_ONCE: usize = 4;
 /// The settings of the web pages.
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
+    /// Where the pages are served: `INKYPAINTMP_WEB_LISTEN`, as `0.0.0.0:7080`.
     pub listen: String,
+    /// The Identity Provider that makes the players' passes, as passes name it, and where this server reaches it, if
+    /// elsewhere (`INKYPAINTMP_IDENTITY_URL`, `INKYPAINTMP_IDENTITY_INTERNAL_URL`).
     pub identity_url: String,
     pub identity_internal_url: String,
+    /// Other names of that provider a pass may give (`INKYPAINTMP_IDENTITY_ALSO_ISSUER`).
     pub also_issuer: Vec<String>,
+    /// The server's address, which a pass must be for, and its other addresses (`INKYPAINTMP_WEB_AUDIENCE`,
+    /// `INKYPAINTMP_WEB_ALSO_ACCEPT`).
     pub audience: String,
     pub also_accept: Vec<String>,
+    /// The players who may do what moderators do, by name, in lower case (`INKYPAINTMP_MODERATORS`).
     pub moderators: Vec<String>,
+    /// The delivery cache's folder (`INKYPAINTMP_BCAT`).
     pub bcat: Option<PathBuf>,
 }
 
@@ -104,14 +112,19 @@ impl Settings {
 /// Who asks: a player of the Identity Provider.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
+    /// Their name, as the pass says it.
     pub name: String,
+    /// The pass they came with.
     pub token: String,
 }
 
 /// What matchmaking holds, with the festival that runs and the team each of its players picked.
 pub struct Seen {
+    /// Matchmaking's searches and lobbies.
     pub view: MatchView,
+    /// The festival that runs, if one.
     pub fest: Option<Fest>,
+    /// The team each player in the view picked for it, by their lobby user id.
     pub teams: HashMap<String, String>,
 }
 
@@ -130,7 +143,7 @@ pub struct Web {
     standings: Mutex<HashMap<String, (Instant, Standings)>>,
     bcat: Mutex<Option<(Instant, String, Value)>>,
     hashed: Mutex<Hashed>,
-    sending: Semaphore,
+    sending: Arc<Semaphore>,
 }
 
 fn secs() -> u64 {
@@ -196,19 +209,22 @@ pub fn matchmaking(view: &MatchView, caller: &str, moderator: bool, now: f64, fe
         users.filter_map(|u| Some((hex_id(u), Value::from(team_word(teams.get(u)?))))).collect()
     };
     let searching = |l: &&lobby::LobbyView| matches!(l.kind, "battle" | "job") && !l.room && l.state == LobbyState::Gathering;
-    let mut queues: BTreeMap<(String, usize), Vec<Search>> = BTreeMap::new();
+    // One entry a mode: its queue and its gathering lobbies together.
+    let mut queues: BTreeMap<String, (usize, Vec<Search>)> = BTreeMap::new();
     for q in &view.queues {
-        let list = queues.entry((q.mode.clone(), q.size)).or_default();
+        let (size, list) = queues.entry(q.mode.clone()).or_default();
+        *size = (*size).max(q.size);
         list.extend(q.tickets.iter().map(|t| (t.id.clone(), t.user.clone(), t.members.clone(), t.since)));
     }
     for l in view.lobbies.iter().filter(searching) {
-        let list = queues.entry((l.mode.clone(), l.capacity)).or_default();
+        let (size, list) = queues.entry(l.mode.clone()).or_default();
+        *size = (*size).max(l.capacity);
         list.extend(l.members.iter().map(|m| (format!("{}/{m}", l.id), m.clone(), Vec::new(), l.created)));
     }
     let mut waiting = 0;
     let modes: Vec<Value> = queues
         .iter()
-        .map(|((mode, size), tickets)| {
+        .map(|(mode, (size, tickets))| {
             let tickets: Vec<Value> = tickets
                 .iter()
                 .map(|(id, user, members, since)| {
@@ -403,7 +419,7 @@ impl Web {
             standings: Mutex::default(),
             bcat: Mutex::default(),
             hashed: Mutex::default(),
-            sending: Semaphore::new(FILES_AT_ONCE),
+            sending: Arc::new(Semaphore::new(FILES_AT_ONCE)),
         }
     }
 
@@ -584,14 +600,22 @@ async fn bcat_file(State(w): State<Arc<Web>>, headers: HeaderMap, Path((title, d
     let ok = title.len() == 16 && title.bytes().all(|b| b.is_ascii_hexdigit()) && cache_name(&dir) && cache_name(&file);
     let Some(root) = w.settings.bcat.as_ref().filter(|_| ok) else { return error(StatusCode::NOT_FOUND, "No such file.") };
     let path = root.join(title).join(dir).join(file);
-    // A few at once: each is read whole, up to 16 MiB.
-    let Ok(_sending) = w.sending.acquire().await else { return error(StatusCode::SERVICE_UNAVAILABLE, "Not available now.") };
+    // A few at once, each read whole (up to 16 MiB) and held until it is sent; more are asked to come again.
+    let Ok(sending) = w.sending.clone().try_acquire_owned() else {
+        return ([(header::RETRY_AFTER, "5")], error(StatusCode::SERVICE_UNAVAILABLE, "Busy: ask again in a moment.")).into_response();
+    };
     let read = off(move || match std::fs::metadata(&path) {
         Ok(m) if m.is_file() && m.len() <= MAX_FILE => std::fs::read(&path).ok(),
         _ => None,
     });
     match read.await.flatten() {
-        Some(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+        Some(bytes) => {
+            use futures_util::stream::{self, StreamExt};
+            let data = stream::once(async move { Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(bytes)) });
+            // Asked for once the data is gone to the connection: the permit goes with it.
+            let done = stream::once(async move { drop(sending) }).filter_map(|()| async { None });
+            ([(header::CONTENT_TYPE, "application/octet-stream")], axum::body::Body::from_stream(data.chain(done))).into_response()
+        }
         None => error(StatusCode::NOT_FOUND, "No such file."),
     }
 }
@@ -648,9 +672,15 @@ pub fn router(web: Arc<Web>) -> Router {
 /// Serves the web pages until the program ends.
 pub async fn serve(rules: Arc<Rules>, settings: Settings) -> Result<(), String> {
     let addr: SocketAddr = settings.listen.parse().map_err(|e| format!("INKYPAINTMP_WEB_LISTEN {}: {e}", settings.listen))?;
-    let fests = {
+    // The database may be busy a moment (`server fest` writing): asked again until it answers.
+    let fests = loop {
         let rules = rules.clone();
-        off(move || rules.fests.db.reader()).await.ok_or("web: the database")?.map_err(|(_, why)| format!("web: the database: {why}"))?
+        match off(move || rules.fests.db.reader()).await {
+            Some(Ok(db)) => break db,
+            Some(Err((_, why))) => eprintln!("web: the database: {why} (asked again in 5 s)"),
+            None => eprintln!("web: the database (asked again in 5 s)"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     };
     let web = Arc::new(Web::new(rules, Fests::new(fests), settings));
     if let Some(remote) = &web.remote {

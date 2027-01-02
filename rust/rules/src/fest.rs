@@ -74,6 +74,7 @@ pub enum Phase {
 }
 
 impl Phase {
+    /// The phase as the web pages and the logs say it.
     pub fn name(self) -> &'static str {
         match self {
             Phase::None => "none",
@@ -101,8 +102,10 @@ pub enum Category {
 }
 
 impl Category {
+    /// Every category, in the order the game and LinkSol list them.
     pub const ALL: [Category; 5] = [Category::Yobisai, Category::PlayerCount, Category::Regular, Category::Challenge, Category::Tricolor];
 
+    /// The category as the web pages name it.
     pub fn name(self) -> &'static str {
         match self {
             Category::Yobisai => "Yobisai",
@@ -124,9 +127,12 @@ impl Category {
     }
 }
 
+/// One of a festival's teams.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Team {
+    /// What players read: "Hot Chocolate".
     pub name: String,
+    /// An emoji the overlay shows beside it, or nothing.
     pub emoji: String,
 }
 
@@ -165,6 +171,7 @@ pub struct Fest {
 }
 
 impl Fest {
+    /// Where the festival is at `now` (seconds since 1970), by its times.
     pub fn phase(&self, now: u64) -> Phase {
         let [open, start, mid, end, close] = self.times;
         match now {
@@ -406,12 +413,14 @@ const COUNT_SECS: u64 = 30;
 /// The festivals, in the server's database.
 #[derive(Clone, Debug)]
 pub struct Fests {
+    /// The database: the server's own connection, or the web pages' reader.
     pub db: Db,
     /// The last count of each festival, when it was made and where the festival was in its times then.
     kept: Arc<Mutex<HashMap<String, (u64, Standings)>>>,
 }
 
 impl Fests {
+    /// The festivals kept in `db`.
     pub fn new(db: Db) -> Self {
         Fests { db, kept: Arc::default() }
     }
@@ -431,6 +440,7 @@ impl Fests {
         t.query_row("SELECT * FROM fests WHERE id = ?1", [id], Fest::from_row).optional().map_err(db::failed)
     }
 
+    /// The festival `id`, if the database has it.
     pub fn get(&self, id: &str) -> Result<Option<Fest>, Refused> {
         self.db.with(|t| Self::of(t, id))
     }
