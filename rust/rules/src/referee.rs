@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 use lobby::value::{Document, Fields, Value};
 use lobby::{users, SessionRules};
 
+use crate::fest::Fests;
+
 const REQUEST: &str = "@@RefereeRequest/";
 const RESULT: &str = "@@RefereeResult/";
 const REPORT: &str = "@@RefereeReport/";
@@ -76,6 +78,8 @@ pub struct Referee {
     config: String,
     /// By the match's name in the documents.
     matches: BTreeMap<String, Match>,
+    /// Where a festival's matches are counted once they end.
+    fests: Option<Fests>,
 }
 
 /// `(what comes before, the match, whose)` of a document of `kind`.
@@ -100,8 +104,8 @@ pub fn may_write(name: &str, writer: &str, number: u32) -> bool {
 }
 
 impl Referee {
-    pub fn new(session: &str, config: &str) -> Self {
-        Self { trace: session.replace('-', ""), config: config.to_owned(), matches: BTreeMap::new() }
+    pub fn new(session: &str, config: &str, fests: Option<Fests>) -> Self {
+        Self { trace: session.replace('-', ""), config: config.to_owned(), matches: BTreeMap::new(), fests }
     }
 
     /// The players' teams when the request has none, in the order they came: a co-op job is one team, a tricolor
@@ -193,7 +197,15 @@ impl Referee {
             return Vec::new();
         }
         m.status = OVER;
+        counted(self.fests.as_ref(), m, now);
         vec![m.document(now)]
+    }
+}
+
+/// A match that ended is counted for its festival, if it was of one. What fails is in the log: the match ends all the same.
+fn counted(fests: Option<&Fests>, m: &Match, now: f64) {
+    if let Some(fests) = fests {
+        let _ = fests.count(&m.fields, now as u64);
     }
 }
 impl SessionRules for Referee {
@@ -216,6 +228,7 @@ impl SessionRules for Referee {
         let mut over = Vec::new();
         for m in self.matches.values_mut().filter(|m| m.status != OVER && m.first_report.is_some_and(|t| now - t >= REPORTS_SECS)) {
             m.status = OVER;
+            counted(self.fests.as_ref(), m, now);
             over.push(m.document(now));
         }
         self.matches.retain(|_, m| m.status == OVER || now - m.opened < GIVEN_UP_SECS);
@@ -258,7 +271,7 @@ mod tests {
 
     #[test]
     fn a_match_from_the_request_to_the_result() {
-        let mut r = Referee::new(SESSION, "private_match_config");
+        let mut r = Referee::new(SESSION, "private_match_config", None);
         let request = Fields::new().with("game_mode", Value::str("private")).with("stage", Value::Int(3)).with("mine", Value::Int(9));
         let said = r.on_member_write(A, &format!("docs/@@RefereeRequest/{OF}"), &request, &members(), 100.0);
         assert_eq!(said.len(), 1);
@@ -313,7 +326,7 @@ mod tests {
         };
         let users: Vec<(u32, String)> = (1..=8).map(|n| (n, format!("user-{n}"))).collect();
         let mut consoles = [Console::Asked; 8];
-        let mut r = Referee::new(SESSION, "private_match_config");
+        let mut r = Referee::new(SESSION, "private_match_config", None);
         let say = |r: &mut Referee, consoles: &mut [Console; 8], who: usize, name: &str, at: f64| {
             for d in r.on_member_write(&users[who].1, name, &Fields::new(), &users, at) {
                 consoles.iter_mut().for_each(|c| *c = hear(*c, status(&d)));
@@ -331,7 +344,7 @@ mod tests {
 
     #[test]
     fn a_player_who_dropped_out_does_not_hold_the_result() {
-        let mut r = Referee::new(SESSION, "private_match_config");
+        let mut r = Referee::new(SESSION, "private_match_config", None);
         r.on_member_write(A, "docs/@@RefereeRequest/m", &Fields::new(), &members(), 0.0);
         r.on_member_write(A, &format!("docs/@@Profile/m/User/{A}"), &Fields::new(), &members(), 1.0);
         let report = Fields::new().with("team_result", Value::str("team1"));
@@ -353,7 +366,7 @@ mod tests {
     fn teams_are_the_requests_or_the_modes() {
         let eight: Vec<(u32, String)> = (1..=8).map(|n| (n, format!("user-{n}"))).collect();
         let sizes = |config: &str, request: Fields| {
-            let mut r = Referee::new(SESSION, config);
+            let mut r = Referee::new(SESSION, config, None);
             let d = r.on_member_write("user-1", "docs/@@RefereeRequest/m", &request, &eight, 1.0).remove(0);
             ["team1", "team2", "team3"].map(|t| list(&d, t).len())
         };
@@ -374,13 +387,13 @@ mod tests {
             assert!(!may_write(&format!("docs/@@{kind}/{OF}/User/{B}"), A, 1), "{kind}");
         }
         assert!(may_write("docs/anything", A, 1));
-        let mut r = Referee::new(SESSION, "private_match_config");
+        let mut r = Referee::new(SESSION, "private_match_config", None);
         assert!(r.on_member_write("a stranger", "docs/@@RefereeRequest/m", &Fields::new(), &members(), 1.0).is_empty());
     }
 
     #[test]
     fn a_match_nobody_reports_is_given_up() {
-        let mut r = Referee::new(SESSION, "private_match_config");
+        let mut r = Referee::new(SESSION, "private_match_config", None);
         r.on_member_write(A, "docs/@@RefereeRequest/m", &Fields::new(), &members(), 0.0);
         r.tick(GIVEN_UP_SECS - 1.0);
         assert!(r.in_event());

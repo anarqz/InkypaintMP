@@ -16,6 +16,7 @@ use rusqlite::params;
 
 mod db;
 mod documents;
+pub mod fest;
 pub mod plaza;
 mod records;
 mod referee;
@@ -100,15 +101,18 @@ fn kind(mode: &str) -> &'static str {
 pub struct Rules {
     saves: saves::Saves,
     documents: documents::Documents,
+    pub fests: fest::Fests,
     /// The account's name of every player who asked something, by user id.
     names: Arc<Mutex<HashMap<String, String>>>,
+    /// The Core the rules are in, once it is built: what the server's web pages show of matchmaking.
+    core: Arc<Mutex<Option<lobby::WeakCore>>>,
 }
 
 impl Default for Rules {
     /// With the server's database, or in a test with one in memory.
     fn default() -> Self {
         let db = db::Db::default();
-        Self { saves: saves::Saves { db: db.clone() }, documents: documents::Documents::new(db), names: Arc::default() }
+        Self { saves: saves::Saves { db: db.clone() }, fests: fest::Fests::new(db.clone()), documents: documents::Documents::new(db), names: Arc::default(), core: Arc::default() }
     }
 }
 
@@ -130,9 +134,19 @@ impl Rules {
     fn names(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// What matchmaking holds now, while the Core lives. Never from within a call of the Core: it holds its lock then.
+    pub fn view(&self) -> Option<lobby::MatchView> {
+        let core = self.core.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+        Some(core.upgrade()?.view())
+    }
 }
 
 impl GameRules for Rules {
+    fn attached(&self, core: lobby::WeakCore) {
+        *self.core.lock().unwrap_or_else(PoisonError::into_inner) = Some(core);
+    }
+
     fn default_tenant(&self) -> &str {
         TENANT
     }
@@ -166,7 +180,11 @@ impl GameRules for Rules {
             toyohr::LOCKER_DOCUMENTS => Some(Ok(Vec::new())),
             toyohr::INITIALIZE_ATTRIBUTES => Some(records::first(&self.documents.db, user, body, (now * 1000.0) as u64)),
             toyohr::CREATE_FEST_POWER => Some(fest_power(user, body, now as u64)),
-            _ => schedule::answer(TENANT, path, body, now).map(Ok).or_else(|| self.saves.answer(TENANT, path, user, name, body, now)),
+            _ => self
+                .fests
+                .answer(TENANT, path, user, body, now as u64)
+                .or_else(|| schedule::answer(TENANT, path, body, now).map(Ok))
+                .or_else(|| self.saves.answer(TENANT, path, user, name, body, now)),
         }
     }
 
@@ -238,7 +256,7 @@ impl GameRules for Rules {
     }
 
     fn session(&self, lobby: &str, mode: &str, _build: Option<&'static str>) -> Box<dyn SessionRules> {
-        Box::new(referee::Referee::new(lobby, config(mode)))
+        Box::new(referee::Referee::new(lobby, config(mode), Some(self.fests.clone())))
     }
 
     fn may_write(&self, name: &str, writer: &str, ussid: u32) -> bool {
@@ -263,8 +281,8 @@ impl GameRules for Rules {
     }
 }
 
-/// The game wants a record of the festival it was told of ([`schedule::FEST`]) before it opens its lobby. That festival
-/// never begins, so these are the numbers of a player who has not played.
+/// The game wants a record of the festival it was told of before it opens its lobby: the one to come
+/// ([`schedule::FEST`]) or a running one. These are the numbers of a player who has not played it.
 fn fest_power(user: &str, body: &[u8], now: u64) -> Result<Vec<u8>, (u32, String)> {
     let asked = toyohr::fest_power_fields(body).map_err(|e| (code::INVALID_ARGUMENT, e.to_string()))?;
     let mut fields = Fields::new()
@@ -275,8 +293,9 @@ fn fest_power(user: &str, body: &[u8], now: u64) -> Result<Vec<u8>, (u32, String
     if let Some(id) = asked.get("fest_id") {
         fields = fields.with("fest_id", id.clone());
     }
+    let fest = asked.get("fest_id").and_then(Value::as_str).filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).unwrap_or(FEST);
     let (name, document) = (format!("{TENANT}/users/{user}"), format!("{TENANT}/documents/services/GameRecord/users/{user}"));
-    Ok(toyohr::fest_power(&format!("{name}/festPowerMeasurements/{FEST}"), &fields, now, &format!("{document}/FestPowerMeasurements/{FEST}")))
+    Ok(toyohr::fest_power(&format!("{name}/festPowerMeasurements/{fest}"), &fields, now, &format!("{document}/FestPowerMeasurements/{fest}")))
 }
 
 #[cfg(test)]

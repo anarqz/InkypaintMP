@@ -154,6 +154,7 @@ impl Db {
             }
         }
         all.execute_batch(TAKEN)?;
+        all.execute_batch(crate::fest::TABLES)?;
         if let Some(dir) = &self.dir {
             take_over(&all, dir)?;
         }

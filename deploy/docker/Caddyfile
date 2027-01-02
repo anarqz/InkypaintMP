@@ -1,5 +1,11 @@
 # HTTPS in front of the seat API (compose profile "https").
 {$INKYPAINTMP_DOMAIN} {
+	# The pages of Inkypaint's launcher, beside the lobby (server/src/web.rs), on the seat's own address: the launcher
+	# shows them the same pass.
+	@launcher path /matchmaking/* /emulator/v1/* /api/v1/inklink/*
+	reverse_proxy @launcher 127.0.0.1:7020 {
+		header_up Cf-Connecting-Ip {remote_host}
+	}
 	reverse_proxy 127.0.0.1:7000 {
 		# The seat server rate-limits per player address; it reads this
 		# header from loopback peers only. Caddy overwrites any value a

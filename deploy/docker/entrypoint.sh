@@ -48,6 +48,15 @@ export INKYPAINTMP_ENDPOINT=${INKYPAINTMP_ENDPOINT:-none}
 # The mod signs players in with Infinity, so a server without it would let nobody in.
 export INKYPAINTMP_IDENTITY=${INKYPAINTMP_IDENTITY:-https://id.infinitymp.dev}
 
+# The launcher's pages, beside the lobby, behind Caddy on the seat's own address (Caddyfile). The passes they take are
+# the seat's.
+if [ "$INKYPAINTMP_ENDPOINT" != none ]; then
+  export INKYPAINTMP_WEB_LISTEN=${INKYPAINTMP_WEB_LISTEN:-127.0.0.1:7020}
+  export INKYPAINTMP_IDENTITY_URL=${INKYPAINTMP_IDENTITY_URL:-$INKYPAINTMP_IDENTITY}
+  export INKYPAINTMP_WEB_AUDIENCE=${INKYPAINTMP_WEB_AUDIENCE:-$INKYPAINTMP_ENDPOINT}
+  export INKYPAINTMP_BCAT=${INKYPAINTMP_BCAT:-$data/bcat}
+fi
+
 # Regenerates server.toml from env/host.toml and merges $data/server.local.toml on every start.
 "${run[@]}" server host --init-only --data "$data" \
   --beholder "$beholder" --region "${INKYPAINTMP_REGION:-none}" --privacy "$privacy"

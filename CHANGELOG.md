@@ -2,6 +2,11 @@
 
 ## Next
 
+- **Splatfests on the server.** `server fest` makes a festival; players pick a team once, matches count for their teams, and the
+  results come halfway and at the end. Inkypaint's overlay shows them. The game itself shows a festival only with its pack, which
+  nobody can make yet.
+- **Inkypaint's overlay shows this server.** The lobby serves the pages of its Matchmaking, Friends and Splatfest tabs, in the shapes
+  LinkSol Network's server gives them. Whoever runs a server of their own needs the new Caddyfile.
 - **Drawings in the plaza.** Post a drawing, and everybody on the server sees it, your friends' first. You can like and report posts.
   The server has to have this version too.
 - **The server keeps everything in one database**, `inkypaintmp.db`, and takes the players' saves of the versions before into it at the

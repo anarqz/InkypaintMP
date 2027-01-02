@@ -87,6 +87,40 @@ them, also while the server runs (with Docker: `docker compose exec server inkyp
     server plaza reports                # what players reported
     server plaza backup <file>          # a copy of the database: don't copy the file itself while the server runs
 
+### Splatfests
+
+A festival is made from a file of `key = value` lines, and the database keeps it with the teams players pick and what comes of their
+matches:
+
+    server fest put <file>    # make a festival, or change one
+    server fest list
+    server fest show <id>     # its count so far; its keys are never shown
+    server fest remove <id>   # with its picks and matches
+
+```
+id = JUEA-00001
+title = Which is best?
+alpha = Hot Chocolate | 🍫
+bravo = Candy Cane
+charlie = Gingerbread
+open = 2027-01-10T00:00:00Z
+start = 2027-01-12T16:00:00Z
+mid = 2027-01-13T16:00:00Z
+end = 2027-01-14T16:00:00Z
+close = 2027-01-14T16:10:00Z
+```
+
+Without a `pack`, a festival is one of the web alone: Inkypaint's overlay shows it, with its results. The game shows one only with its
+pack in the delivery cache (`INKYPAINTMP_BCAT`, `<title>/<folder>/<file>`) and the keys of each part of it (`notice_key`, `start_key`,
+`alpha_key`, `bravo_key`, `charlie_key`, `winners_key`). Nobody has made such a pack of their own yet.
+
+### Inkypaint's overlay
+
+The lobby also serves the pages Inkypaint's overlay reads (matchmaking, friends, festivals) when `INKYPAINTMP_WEB_LISTEN` says where,
+with `INKYPAINTMP_IDENTITY_URL` and `INKYPAINTMP_WEB_AUDIENCE` (the seat's address). Docker sets them, and its Caddy sends
+`/matchmaking/*`, `/emulator/v1/*` and `/api/v1/inklink/*` there. Without Docker, a reverse proxy of your own has to do the same.
+`INKYPAINTMP_MODERATORS` names the moderators.
+
 ## Build
 
     git submodule update --init

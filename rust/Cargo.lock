@@ -1058,6 +1058,7 @@ dependencies = [
  "reqwest",
  "seat",
  "serde_json",
+ "sha2",
  "ticket",
  "tokio",
 ]

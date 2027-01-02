@@ -14,14 +14,16 @@ inkypaintmp-rules = { path = "../rules" }
 npln-server.workspace = true
 seat.workspace = true
 tokio.workspace = true
+lobby.workspace = true
+# The launcher's pages (src/web.rs): the seat server's own versions.
+axum = "0.7"
+serde_json = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
-lobby.workspace = true
 product.workspace = true
 ticket.workspace = true
 # tools/dev only: a network with made-up players. The seat server's own versions of these.
 identity = { git = "https://github.com/InfinityMP/identity", rev = "57da0acbb42606c7f1cda7cbacb3b88c9d8be4fe" }
-axum = "0.7"
 ed25519-dalek = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-serde_json = "1"
