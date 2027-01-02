@@ -259,6 +259,11 @@ impl GameRules for Rules {
         Box::new(referee::Referee::new(lobby, config(mode), Some(self.fests.clone())))
     }
 
+    /// A room never counts for a festival: its creator chose its config.
+    fn room_session(&self, lobby: &str, mode: &str, _build: Option<&'static str>) -> Box<dyn SessionRules> {
+        Box::new(referee::Referee::new(lobby, config(mode), None))
+    }
+
     fn may_write(&self, name: &str, writer: &str, ussid: u32) -> bool {
         referee::may_write(name, writer, ussid)
     }

@@ -330,6 +330,16 @@ pub struct Played {
     pub event: Option<String>,
 }
 
+/// Whether a match's slots are the whole teams of its kind, each player in one slot only: four and four, or in a
+/// tricolor battle two, four and two (in any order).
+pub fn whole_teams(m: &Played) -> bool {
+    let mut sizes: Vec<usize> = m.slots.iter().map(Vec::len).filter(|n| *n > 0).collect();
+    sizes.sort_unstable();
+    let all: Vec<&str> = m.slots.iter().flatten().map(|p| users::tail(p)).collect();
+    let distinct = all.iter().enumerate().all(|(i, a)| !all[..i].contains(a));
+    distinct && sizes == if m.kind == "tricolor" { vec![2, 2, 4] } else { vec![4, 4] }
+}
+
 /// The players of a match's slot (`team1`, `team2`, `team3`).
 pub fn slot(fields: &Fields, name: &str) -> Vec<String> {
     let Some(Value::Map(teams)) = fields.get("teams") else { return Vec::new() };
@@ -535,12 +545,13 @@ impl Fests {
     /// Counts a festival match that ended: once, when it was of the festival the server runs, in its battles' part of
     /// it, and played by its slots' teams. True: it was counted now.
     ///
+    /// Only whole teams of different players count: four against four, or two, four and two in a tricolor battle.
     /// Each slot is the team most of its players picked; a slot whose players are level has none. The winning slot's
     /// team wins, unless another slot is of the same team too (a match of one team against itself shows nothing of
     /// the teams) or the slot has none.
     pub fn count(&self, m: &Played, now: u64) -> Result<bool, Refused> {
         let needed = if m.kind == "tricolor" { 3 } else { 2 };
-        if !match_name(&m.request) || m.slots[..needed].iter().any(Vec::is_empty) {
+        if !match_name(&m.request) || !whole_teams(m) {
             return Ok(false);
         }
         self.db.with(|t| {
@@ -1037,25 +1048,31 @@ mod tests {
             s.pick(&f, u, t, "US", T0).unwrap();
         }
         let play = T0 + 25 * H;
-        let v = played("JUEA-1", "m1", [&["a1", "a2"], &["b1", "b2"], &[]], 1, "regular");
+        // Players with no pick fill a team (x1 ...) and have no say in what it is.
+        let v = played("JUEA-1", "m1", [&["a1", "a2", "x1", "x2"], &["b1", "b2", "x3", "x4"], &[]], 1, "regular");
         assert!(!s.count(&v, T0 + 1).unwrap(), "not before it starts");
         assert!(s.count(&v, play).unwrap());
         assert!(!s.count(&v, play + 1).unwrap(), "once");
-        let tri = played("JUEA-1", "m2", [&["a1"], &["b1"], &["c1"]], 0, "tricolor");
+        let tri = played("JUEA-1", "m2", [&["a1", "x1"], &["b1", "x2", "x3", "x4"], &["c1", "x5"]], 0, "tricolor");
         assert!(!s.count(&tri, play).unwrap(), "Tricolor is of the second half");
         assert!(s.count(&tri, T0 + 49 * H).unwrap());
-        let other = played("JUEA-9", "m3", [&["a1"], &["b1"], &[]], 0, "regular");
+        let other = played("JUEA-9", "m3", [&["a1", "x1", "x2", "x3"], &["b1", "x4", "x5", "x6"], &[]], 0, "regular");
         assert!(!s.count(&other, play).unwrap(), "a festival it does not run");
-        assert!(!s.count(&played("JUEA-1", "m4", [&["a1"], &[], &[]], 0, "regular"), play).unwrap(), "a side with nobody");
-        assert!(!s.count(&played("JUEA-1", "tenants/x", [&["a1"], &["b1"], &[]], 0, "regular"), play).unwrap(), "a name no game reads");
+        assert!(!s.count(&played("JUEA-1", "m4", [&["a1", "x1", "x2", "x3"], &[], &[]], 0, "regular"), play).unwrap(), "a side with nobody");
+        assert!(!s.count(&played("JUEA-1", "tenants/x", [&["a1", "x1", "x2", "x3"], &["b1", "x4", "x5", "x6"], &[]], 0, "regular"), play).unwrap(), "a name no game reads");
+        // Only whole teams of different players: one player alone in both slots, or a short team, counts nothing.
+        assert!(!s.count(&played("JUEA-1", "m7", [&["a1"], &["a1"], &[]], 0, "regular"), play).unwrap(), "one player twice");
+        assert!(!s.count(&played("JUEA-1", "m7", [&["a1", "x1", "x2", "x3"], &["a1", "x4", "x5", "x6"], &[]], 0, "regular"), play).unwrap(), "one player on two sides");
+        assert!(!s.count(&played("JUEA-1", "m7", [&["a1", "x1", "x2"], &["b1", "x4", "x5", "x6"], &[]], 1, "regular"), play).unwrap(), "three against four");
+        assert!(!s.count(&played("JUEA-1", "m7", [&["a1", "x1", "x2", "x3"], &["b1", "x4", "x5", "x6"], &[]], 0, "tricolor"), T0 + 49 * H).unwrap(), "a tricolor battle has three teams");
         let winner = |request: &str| -> String {
             s.db.with(|t| t.query_row("SELECT winner FROM fest_matches WHERE request = ?1", [request], |r| r.get(0)).map_err(db::failed)).unwrap()
         };
         assert_eq!(winner("m1"), "bravo");
         // Alpha against alpha shows nothing of the teams; nor does a side whose players are level.
-        assert!(s.count(&played("JUEA-1", "m5", [&["a1"], &["a2"], &[]], 0, "regular"), play).unwrap());
+        assert!(s.count(&played("JUEA-1", "m5", [&["a1", "x1", "x2", "x3"], &["a2", "x4", "x5", "x6"], &[]], 0, "regular"), play).unwrap());
         assert_eq!(winner("m5"), "");
-        assert!(s.count(&played("JUEA-1", "m6", [&["a1", "b1"], &["b2"], &[]], 0, "regular"), play).unwrap());
+        assert!(s.count(&played("JUEA-1", "m6", [&["a1", "b1", "x1", "x2"], &["b2", "x3", "x4", "x5"], &[]], 0, "regular"), play).unwrap());
         assert_eq!(winner("m6"), "");
     }
 
@@ -1088,9 +1105,9 @@ mod tests {
             n += 1;
             s.count(&played("JUEA-1", &format!("m{n}"), slots, won, kind), at).unwrap();
         };
-        play([&["b1"], &["a1"], &[]], 0, "regular", T0 + 25 * H);
-        play([&["b1"], &["c1"], &[]], 0, "challenge", T0 + 26 * H);
-        play([&["a1"], &["b1"], &["c1"]], 2, "tricolor", T0 + 50 * H);
+        play([&["b1", "x1", "x2", "x3"], &["a1", "x4", "x5", "x6"], &[]], 0, "regular", T0 + 25 * H);
+        play([&["b1", "x1", "x2", "x3"], &["c1", "x4", "x5", "x6"], &[]], 0, "challenge", T0 + 26 * H);
+        play([&["a1", "x1"], &["b1", "x2", "x3", "x4"], &["c1", "x5"]], 2, "tricolor", T0 + 50 * H);
         assert_eq!(s.standings(&f, T0 + 47 * H).unwrap().midterm, None, "nothing before halfway");
         let half = s.standings(&f, T0 + 49 * H).unwrap();
         assert_eq!(half.phase, Phase::SecondHalf);
@@ -1145,11 +1162,11 @@ mod tests {
         // From the end, while the game is told of the festival: the results and the points.
         let end = s.answer(crate::TENANT, toyohr::GET_FEST_RESULT, "u1", &result, T0 + 72 * H).unwrap().unwrap();
         assert!(lobby::wire::bytes_field(&end, 4).unwrap().is_some() && lobby::wire::bytes_field(&end, 5).unwrap().is_some());
-        let v = Played { event: big_win("100x"), ..played("JUEA-1", "m1", [&["u1"], &["x"], &[]], 0, "regular") };
+        let v = Played { event: big_win("100x"), ..played("JUEA-1", "m1", [&["u1", "x1", "x2", "x3"], &["x", "x4", "x5", "x6"], &[]], 0, "regular") };
         s.count(&v, T0 + 25 * H).unwrap();
         let news = s.news(crate::TENANT, "JUEA-1").unwrap();
         assert_eq!(news.len(), 1);
-        assert_eq!((news[0].team.as_str(), news[0].kind.as_str(), news[0].winners.clone()), ("bravo", "100x", vec!["u1".to_owned()]));
+        assert_eq!((news[0].team.as_str(), news[0].kind.as_str(), news[0].winners.clone()), ("bravo", "100x", ["u1", "x1", "x2", "x3"].map(String::from).to_vec()), "the whole winning side");
     }
 
     #[test]
