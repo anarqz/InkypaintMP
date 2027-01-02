@@ -112,8 +112,10 @@ close = 2027-01-14T16:10:00Z
 
 Without a `pack`, a festival is one of the web alone: Inkypaint's overlay shows it, with its results. The game shows one only with its
 pack and the keys of each part of it (`notice_key`, `start_key`, `alpha_key`, `bravo_key`, `charlie_key`, `winners_key`). Every game is
-then told of it and fetches the pack from its delivery cache, which the mod does not fill yet: so `put` takes a festival with a pack only
-with `--with-pack`. Nobody has made such a pack of their own yet.
+then told of it and fetches the pack from its delivery cache. The mod (0.3.0 and newer) fills that from the server's delivery folder,
+`INKYPAINTMP_BCAT`, as `0100c2500fc20000/<folder>/<file>` (the title in lower case), up to 256 MiB. So `put` takes a festival with
+a pack only with `--with-pack`: give it once the pack is in that folder and the players have a mod that fetches it. Nobody has made
+such a pack of their own yet.
 
 Only the matches of festival battles count (their mode is `fest_match_*`), for the players the lobby had in them, with the winner most of
 their consoles report.

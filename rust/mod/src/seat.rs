@@ -35,8 +35,8 @@ const FIRST_WAIT: Duration = Duration::from_secs(5);
 const LONGEST_WAIT: Duration = Duration::from_secs(120);
 /// An empty friend list may be one that has not come yet: it is believed after this long.
 const NO_FRIENDS: Duration = Duration::from_secs(10);
-/// How long a pass for the server is good for, less a margin: Infinity makes them out for ten minutes.
-const PASS_SECS: u64 = 540;
+/// How long before its end the launcher stops using a pass it is handed: it may be on its way then.
+const PASS_MARGIN: u64 = 30;
 /// What Inkypaint's launcher reads to show this server in its overlay, beside the mod's settings.
 const HANDOFF: &str = "inkypaintmp-online.json";
 /// How often what the server delivers is fetched again.
@@ -79,6 +79,8 @@ struct Work<'a> {
     since: Instant,
     /// When what the server delivers was last fetched.
     delivered: Option<Instant>,
+    /// The pass last handed to Inkypaint's launcher.
+    handed: Option<String>,
 }
 
 pub struct Seat {
@@ -87,8 +89,9 @@ pub struct Seat {
     shown: Mutex<Shown>,
     ending: Mutex<Ending>,
     moved: Condvar,
-    /// What the server delivers is being fetched.
+    /// What the server delivers is being fetched, and what is known of the files fetched before.
     delivering: Arc<AtomicBool>,
+    known: Arc<Mutex<crate::delivery::Known>>,
 }
 
 #[derive(Default)]
@@ -99,7 +102,8 @@ struct Ending {
 
 impl Seat {
     pub fn new(host: Host, folder: PathBuf) -> Seat {
-        Seat { host, folder, shown: Mutex::default(), ending: Mutex::default(), moved: Condvar::new(), delivering: Arc::default() }
+        let (shown, ending, moved) = (Mutex::default(), Mutex::default(), Condvar::new());
+        Seat { host, folder, shown, ending, moved, delivering: Arc::default(), known: Arc::default() }
     }
 
     pub fn shown(&self) -> MutexGuard<'_, Shown> {
@@ -138,8 +142,19 @@ impl Seat {
     fn play(&self, inf: &Infinity) {
         let now = Instant::now();
         let (server, told) = (String::new(), String::new());
-        let mut w =
-            Work { inf, http: Http::default(), play: None, server, held: None, next: now, wait: FIRST_WAIT, told, since: now, delivered: None };
+        let mut w = Work {
+            inf,
+            http: Http::default(),
+            play: None,
+            server,
+            held: None,
+            next: now,
+            wait: FIRST_WAIT,
+            told,
+            since: now,
+            delivered: None,
+            handed: None,
+        };
         while !self.rest() {
             self.events(&mut w);
             self.look(&mut w);
@@ -273,7 +288,7 @@ impl Seat {
         }
         w.held = Some(Held { url: format!("{}/seat/v1/sessions/{id}", w.server), key, name, renew: Instant::now() + RENEW });
         w.wait = FIRST_WAIT;
-        self.hand_off(&w.server, Some(&pass));
+        self.hand_off(w, Some(&pass));
         self.deliver(w, &pass);
         self.seated(w, &r.body)
     }
@@ -317,6 +332,13 @@ impl Seat {
     /// Asks after the seat, which keeps it.
     fn keep(&self, w: &mut Work) -> Duration {
         self.renew(w);
+        if w.held.is_none() {
+            return TICK;
+        }
+        // The launcher gets each new pass as it comes, before the one it has runs out.
+        if let Got::Pass(pass) = w.inf.server_pass(&w.server) {
+            self.hand_off(w, Some(&pass));
+        }
         let Some(h) = &w.held else { return TICK };
         let bearer = format!("Bearer {}", h.key);
         let r = match w.http.send(Method::Get, &h.url, &[("Authorization", &bearer)], None, QUICK) {
@@ -354,7 +376,7 @@ impl Seat {
         };
         h.renew = Instant::now() + if done { RENEW } else { RENEW_AGAIN };
         if let Some(pass) = pass {
-            self.hand_off(&w.server, Some(&pass));
+            self.hand_off(w, Some(&pass));
             self.deliver(w, &pass);
         }
     }
@@ -366,10 +388,11 @@ impl Seat {
             return;
         }
         w.delivered = Some(Instant::now());
-        let (http, server, pass, folder, host, busy) =
-            (w.http.clone(), w.server.clone(), pass.to_owned(), self.folder.join("news"), self.host, self.delivering.clone());
+        let (http, server, pass, folder, host, busy, known) =
+            (w.http.clone(), w.server.clone(), pass.to_owned(), self.folder.join("news"), self.host, self.delivering.clone(), self.known.clone());
         let started = std::thread::Builder::new().name("inkypaintmp-delivery".into()).spawn(move || {
-            match crate::delivery::fetch(&http, &server, &pass, &folder) {
+            let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+            match crate::delivery::fetch(&http, &server, &pass, &folder, &mut known) {
                 Ok(0) => {}
                 Ok(n) => host.log(&format!("delivery cache: {n} new files from {server}")),
                 Err(e) => host.log(&format!("delivery cache of {server}: {e}")),
@@ -383,24 +406,32 @@ impl Seat {
 
     /// Tells Inkypaint's launcher where the player plays and with which pass, so that its overlay shows that server's
     /// matchmaking, friends and festivals (the server's `web` pages): `{data}/mod-settings/inkypaintmp-online.json`.
-    /// The pass is good for this server alone, for minutes, and the file is the player's own. `None` takes it away.
-    fn hand_off(&self, server: &str, pass: Option<&str>) {
+    /// The pass is good for this server alone, for minutes: the file says until when, as the pass does. It is the
+    /// player's own on Linux (mode 0600). On Windows it has the rights of the game's folder: a library on a drive other
+    /// users read lets them read it too. `None` takes it away.
+    fn hand_off(&self, w: &mut Work, pass: Option<&str>) {
         let Some(data) = self.folder.parent() else { return };
         let file = data.join("mod-settings").join(HANDOFF);
         let Some(pass) = pass else {
             let _ = std::fs::remove_file(&file);
+            w.handed = None;
             return;
         };
+        if w.handed.as_deref() == Some(pass) {
+            return;
+        }
         let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
-        let text = json!({"server": server, "token": pass, "expires": now + PASS_SECS, "pid": std::process::id()}).to_string();
-        if let Err(e) = write_private(&file, text.as_bytes()) {
-            self.host.log(&format!("{}: {e}", file.display()));
+        let expires = infinity::token::expires_of(pass).map_or(now + 60, |e| e.saturating_sub(PASS_MARGIN));
+        let text = json!({"server": w.server, "token": pass, "expires": expires}).to_string();
+        match write_private(&file, text.as_bytes()) {
+            Ok(()) => w.handed = Some(pass.to_owned()),
+            Err(e) => self.host.log(&format!("{}: {e}", file.display())),
         }
     }
 
     fn leave(&self, w: &mut Work) {
         self.shown().forget_seat();
-        self.hand_off(&w.server, None);
+        self.hand_off(w, None);
         let Some(h) = w.held.take() else { return };
         w.inf.playing_on(None);
         let bearer = format!("Bearer {}", h.key);
@@ -415,8 +446,10 @@ fn write_private(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let part = file.with_extension("part");
+    // A new file each time: the mode below is given only to a file that is made.
+    let _ = std::fs::remove_file(&part);
     let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let mut out = o.open(&part)?;

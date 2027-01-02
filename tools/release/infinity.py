@@ -30,8 +30,8 @@ def for_every_system(recomp: dict) -> dict:
         programs = step["program"]
         step["program"] = programs + [p[: -len(".exe")] + ("3" if p.endswith("python.exe") else "") for p in programs
                                       if p.endswith(".exe") and p[: -len(".exe")] not in programs]
-    done = recomp.get("prepare", {}).get("done", [])
-    recomp["prepare"]["done"] = [d[: -len(".exe")] + "{exe}" if d.endswith(".exe") else d for d in done] if done else done
+    if recomp.get("prepare", {}).get("done"):
+        recomp["prepare"]["done"] = [d[: -len(".exe")] + "{exe}" if d.endswith(".exe") else d for d in recomp["prepare"]["done"]]
     system = recomp.setdefault("system", {})
     if "windows" in system and "linux" not in system:
         system["linux"] = {k: v for k, v in system["windows"].items() if k != "version"}

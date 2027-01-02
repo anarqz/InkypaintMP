@@ -84,6 +84,7 @@ def main() -> None:
         for name, data in files.items():
             info = zipfile.ZipInfo(f"{MOD}/{name}", (2026, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3  # Unix: unzip programs take the modes below only from such a zip
             info.external_attr = (0o755 if name.endswith(".so") else 0o644) << 16
             z.writestr(info, data)
     digest = hashlib.sha256(target.read_bytes()).hexdigest()

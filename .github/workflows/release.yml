@@ -25,11 +25,18 @@ jobs:
         with:
           submodules: true
       - run: cargo test --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod -p inkypaintmp-rules
-      - run: cargo build --release --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod
+      # For glibc 2.28, as Inkypaint's AppImage is built: a library linked on this runner would want 2.39.
+      - name: Plugin for glibc 2.28
+        run: |
+          pip install --quiet ziglang==0.14.0
+          cargo install --locked cargo-zigbuild@0.20.1
+          rustup target add x86_64-unknown-linux-gnu
+          cargo zigbuild --release --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod --target x86_64-unknown-linux-gnu.2.28
+          objdump -T rust/target/x86_64-unknown-linux-gnu/release/libinkypaintmp_mod.so | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1
       - uses: actions/upload-artifact@v7
         with:
           name: linux-plugin
-          path: rust/target/release/libinkypaintmp_mod.so
+          path: rust/target/x86_64-unknown-linux-gnu/release/libinkypaintmp_mod.so
           if-no-files-found: error
 
   build:

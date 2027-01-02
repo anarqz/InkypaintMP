@@ -832,10 +832,11 @@ pub fn run(args: &[&str], now: u64) -> Result<String, String> {
             let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
             let f = from_text(&text)?;
             f.check()?;
-            // Every game would fetch the pack: only where it can get it. The mod does not get the delivery cache yet.
+            // Every game would fetch the pack: only where it can get it.
             if f.in_game() && args.len() < 3 {
                 return Err("a festival with a pack is told to every game, which then needs the pack in its delivery cache: \
-                            InkypaintMP's mod does not fetch it yet. Give --with-pack only when the players' games have it"
+                            the mod (0.3.0 and newer) fetches it from the server's delivery folder. Give --with-pack once the \
+                            pack is there and the players have such a mod"
                     .into());
             }
             fests.put(&f, now).map_err(why)?;
