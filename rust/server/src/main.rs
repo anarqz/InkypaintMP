@@ -29,6 +29,8 @@ async fn main() {
         }
         return;
     }
+    // Before anything of the workspace runs: the web pages' pass checks read it too, maybe before the lobby starts.
+    product::install(inkypaintmp_rules::PRODUCT);
     let rules = std::sync::Arc::new(inkypaintmp_rules::Rules::default());
     // The launcher's pages live beside the lobby, whose matchmaking they show.
     if matches!(args.first().map(String::as_str), Some("lobby" | "host")) {

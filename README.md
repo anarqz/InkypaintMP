@@ -92,7 +92,7 @@ them, also while the server runs (with Docker: `docker compose exec server inkyp
 A festival is made from a file of `key = value` lines, and the database keeps it with the teams players pick and what comes of their
 matches:
 
-    server fest put <file>    # make a festival, or change one
+    server fest put <file>    # make a festival, or change one (one with a pack: add --with-pack)
     server fest list
     server fest show <id>     # its count so far; its keys are never shown
     server fest remove <id>   # with its picks and matches
@@ -111,15 +111,20 @@ close = 2027-01-14T16:10:00Z
 ```
 
 Without a `pack`, a festival is one of the web alone: Inkypaint's overlay shows it, with its results. The game shows one only with its
-pack in the delivery cache (`INKYPAINTMP_BCAT`, `<title>/<folder>/<file>`) and the keys of each part of it (`notice_key`, `start_key`,
-`alpha_key`, `bravo_key`, `charlie_key`, `winners_key`). Nobody has made such a pack of their own yet.
+pack and the keys of each part of it (`notice_key`, `start_key`, `alpha_key`, `bravo_key`, `charlie_key`, `winners_key`). Every game is
+then told of it and fetches the pack from its delivery cache, which the mod does not fill yet: so `put` takes a festival with a pack only
+with `--with-pack`. Nobody has made such a pack of their own yet.
+
+Only the matches of festival battles count (their mode is `fest_match_*`), for the players the lobby had in them, with the winner most of
+their consoles report.
 
 ### Inkypaint's overlay
 
 The lobby also serves the pages Inkypaint's overlay reads (matchmaking, friends, festivals) when `INKYPAINTMP_WEB_LISTEN` says where,
 with `INKYPAINTMP_IDENTITY_URL` and `INKYPAINTMP_WEB_AUDIENCE` (the seat's address). Docker sets them, and its Caddy sends
 `/matchmaking/*`, `/emulator/v1/*` and `/api/v1/inklink/*` there. Without Docker, a reverse proxy of your own has to do the same.
-`INKYPAINTMP_MODERATORS` names the moderators.
+`INKYPAINTMP_MODERATORS` names the moderators. A server with other addresses, or an Identity Provider with other URLs, names them in
+`INKYPAINTMP_WEB_ALSO_ACCEPT` and `INKYPAINTMP_IDENTITY_ALSO_ISSUER` (by commas), as the seat's `also_accept` and `also_issuer`.
 
 ## Build
 

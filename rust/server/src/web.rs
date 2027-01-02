@@ -7,20 +7,25 @@
 //! - `GET /matchmaking/data`: who searches and the lobbies anybody can join (a player sees their own party and private
 //!   battle too);
 //! - `GET /emulator/v1/me`, `/friends`, `/friend-requests`, `POST /emulator/v1/presence`: the player and their Infinity
-//!   friends, to read. Friends are made in the Infinity Launcher;
+//!   friends, to read. Friends are made in the Infinity Launcher. A friend who plays here is shown as playing to the
+//!   player's friends only, who see where they play at the Identity Provider already;
 //! - `GET /emulator/v1/bcat/<title>` and its files: the delivery cache, from the folder `INKYPAINTMP_BCAT`;
 //! - `GET /api/v1/inklink/public/fests` and `/fests/<id>`: the festivals and their results, for anybody.
 //!
 //! Its callers show the server pass the mod holds for this server (`Authorization: Bearer`), checked against the
 //! Identity Provider's keys. It runs in the lobby's program, beside the game's rules, and is served on the seat
-//! server's own address by the reverse proxy in front of both. Settings, all from the environment:
+//! server's own address by the reverse proxy in front of both. What it asks of the database goes through a connection
+//! of its own that only reads, off the lobby's threads, and is kept a while: callers never hold up the game's calls.
+//! Settings, all from the environment:
 //!
 //! | | |
 //! | --- | --- |
 //! | `INKYPAINTMP_WEB_LISTEN` | where to listen, `127.0.0.1:7020`. Without it there are no web pages |
 //! | `INKYPAINTMP_IDENTITY_URL` | the Identity Provider's public URL, the issuer of passes |
 //! | `INKYPAINTMP_IDENTITY_INTERNAL_URL` | where to reach it, when not there |
+//! | `INKYPAINTMP_IDENTITY_ALSO_ISSUER` | its other public URLs, by commas (the seat's `[identity] also_issuer`) |
 //! | `INKYPAINTMP_WEB_AUDIENCE` | the seat server's public address (`[announce] endpoint`): what passes are for |
+//! | `INKYPAINTMP_WEB_ALSO_ACCEPT` | its other addresses, by commas (the seat's `[identity] also_accept`) |
 //! | `INKYPAINTMP_MODERATORS` | the names of the moderators, by commas |
 //! | `INKYPAINTMP_BCAT` | the delivery cache's folder: `<title>/<folder>/<file>` |
 
@@ -28,28 +33,34 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use inkypaintmp_rules::fest::{Category, Fest, Standings, TEAMS};
+use inkypaintmp_rules::fest::{Category, Fest, Fests, Phase, Standings, TEAMS};
 use inkypaintmp_rules::Rules;
+use lobby::lobbies::State as LobbyState;
 use lobby::MatchView;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 /// Splatoon 3, as the launcher names it.
 pub const TITLE: &str = "0100c2500fc20000";
 /// How long an answer is kept for the next callers: the overlay asks every 3 s, and every one of them at once.
 const VIEW_SECS: f64 = 1.0;
+/// How long the festivals, a festival's standings and the delivery cache's list are kept.
+const FESTS_SECS: f64 = 10.0;
 const STANDINGS_SECS: f64 = 30.0;
 const BCAT_SECS: f64 = 60.0;
-/// The delivery cache's limits, as the launcher's.
+/// The delivery cache's limits, as the launcher's, and the files sent at once.
 const MAX_FOLDERS: usize = 64;
+const MAX_FILES: usize = 256;
 const MAX_FILE: u64 = 16 << 20;
+const FILES_AT_ONCE: usize = 4;
 
 /// The settings of the web pages.
 #[derive(Clone, Debug, Default)]
@@ -57,7 +68,9 @@ pub struct Settings {
     pub listen: String,
     pub identity_url: String,
     pub identity_internal_url: String,
+    pub also_issuer: Vec<String>,
     pub audience: String,
+    pub also_accept: Vec<String>,
     pub moderators: Vec<String>,
     pub bcat: Option<PathBuf>,
 }
@@ -66,6 +79,7 @@ impl Settings {
     /// From the environment; `None` without `INKYPAINTMP_WEB_LISTEN`.
     pub fn from_env() -> Result<Option<Self>, String> {
         let var = |k: &str| std::env::var(format!("INKYPAINTMP_{k}")).unwrap_or_default().trim().to_owned();
+        let list = |k: &str| var(k).split(',').map(|a| a.trim().trim_end_matches('/').to_owned()).filter(|a| !a.is_empty()).collect();
         let listen = var("WEB_LISTEN");
         if listen.is_empty() {
             return Ok(None);
@@ -74,7 +88,9 @@ impl Settings {
             listen,
             identity_url: var("IDENTITY_URL").trim_end_matches('/').to_owned(),
             identity_internal_url: var("IDENTITY_INTERNAL_URL").trim_end_matches('/').to_owned(),
+            also_issuer: list("IDENTITY_ALSO_ISSUER"),
             audience: var("WEB_AUDIENCE").trim_end_matches('/').to_owned(),
+            also_accept: list("WEB_ALSO_ACCEPT"),
             moderators: var("MODERATORS").split(',').map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect(),
             bcat: Some(var("BCAT")).filter(|b| !b.is_empty()).map(PathBuf::from),
         };
@@ -92,14 +108,29 @@ pub struct Caller {
     pub token: String,
 }
 
+/// What matchmaking holds, with the festival that runs and the team each of its players picked.
+pub struct Seen {
+    pub view: MatchView,
+    pub fest: Option<Fest>,
+    pub teams: HashMap<String, String>,
+}
+
+/// A file of the delivery cache that was hashed: its length and time, and its SHA-256.
+type Hashed = HashMap<PathBuf, (u64, SystemTime, String)>;
+
 /// What the web pages need.
 pub struct Web {
     rules: Arc<Rules>,
+    /// The festivals, through the connection that only reads.
+    fests: Fests,
     remote: Option<seat::remote::Remote>,
     settings: Settings,
-    view: Mutex<Option<(Instant, Arc<MatchView>)>>,
+    seen: Mutex<Option<(Instant, Arc<Seen>)>>,
+    all_fests: Mutex<Option<(Instant, Arc<Vec<Fest>>)>>,
     standings: Mutex<HashMap<String, (Instant, Standings)>>,
     bcat: Mutex<Option<(Instant, String, Value)>>,
+    hashed: Mutex<Hashed>,
+    sending: Semaphore,
 }
 
 fn secs() -> u64 {
@@ -143,7 +174,13 @@ fn error(status: StatusCode, message: &str) -> Response {
 
 // ---- the shapes --------------------------------------------------------------------------------------------------------
 
+/// A search as the overlay shows one: its id, who searches, with whom, and since when.
+type Search = (String, String, Vec<String>, f64);
+
 /// `/matchmaking/data` of `view` for `caller`, at `now`. `teams`: the fest team of a lobby user, where they picked one.
+///
+/// A search waits in a lobby that gathers its players, so a battle or job lobby that is gathering is shown as the
+/// searches of its mode, one for each member, as LinkSol shows its queues; the others are its sessions.
 pub fn matchmaking(view: &MatchView, caller: &str, moderator: bool, now: f64, fest: Option<&Fest>, teams: &HashMap<String, String>) -> Value {
     let me = hex_of_name(caller);
     let mine = |uid: &str| hex_id(uid) == me;
@@ -155,36 +192,44 @@ pub fn matchmaking(view: &MatchView, caller: &str, moderator: bool, now: f64, fe
         }
         id
     };
+    let fest_teams = |users: &mut dyn Iterator<Item = &String>| -> Map<String, Value> {
+        users.filter_map(|u| Some((hex_id(u), Value::from(team_word(teams.get(u)?))))).collect()
+    };
+    let searching = |l: &&lobby::LobbyView| matches!(l.kind, "battle" | "job") && !l.room && l.state == LobbyState::Gathering;
+    let mut queues: BTreeMap<(String, usize), Vec<Search>> = BTreeMap::new();
+    for q in &view.queues {
+        let list = queues.entry((q.mode.clone(), q.size)).or_default();
+        list.extend(q.tickets.iter().map(|t| (t.id.clone(), t.user.clone(), t.members.clone(), t.since)));
+    }
+    for l in view.lobbies.iter().filter(searching) {
+        let list = queues.entry((l.mode.clone(), l.capacity)).or_default();
+        list.extend(l.members.iter().map(|m| (format!("{}/{m}", l.id), m.clone(), Vec::new(), l.created)));
+    }
     let mut waiting = 0;
-    let modes: Vec<Value> = view
-        .queues
+    let modes: Vec<Value> = queues
         .iter()
-        .map(|q| {
-            let tickets: Vec<Value> = q
-                .tickets
+        .map(|((mode, size), tickets)| {
+            let tickets: Vec<Value> = tickets
                 .iter()
-                .map(|t| {
-                    waiting += 1 + t.members.len();
+                .map(|(id, user, members, since)| {
+                    waiting += 1 + members.len();
                     let mut ticket = json!({
-                        "userId": name(&t.user),
-                        "members": t.members.iter().map(|m| name(m)).collect::<Vec<_>>(),
-                        "waitingForSeconds": (now - t.since).max(0.0) as u64,
+                        "userId": name(user),
+                        "members": members.iter().map(|m| name(m)).collect::<Vec<_>>(),
+                        "waitingForSeconds": (now - since).max(0.0) as u64,
                     });
                     if moderator {
-                        ticket["id"] = t.id.clone().into();
+                        ticket["id"] = id.clone().into();
                     }
-                    let fest_teams: Map<String, Value> = std::iter::once(&t.user)
-                        .chain(&t.members)
-                        .filter_map(|u| Some((hex_id(u), Value::from(team_word(teams.get(u)?)))))
-                        .collect();
-                    if !fest_teams.is_empty() {
-                        ticket["festTeams"] = Value::Object(fest_teams);
+                    let picked = fest_teams(&mut std::iter::once(user).chain(members));
+                    if !picked.is_empty() {
+                        ticket["festTeams"] = Value::Object(picked);
                     }
                     ticket
                 })
                 .collect();
             json!({
-                "mode": q.mode, "size": q.size, "overridden": false, "countdown": false, "countdownSeconds": 0,
+                "mode": mode, "size": size, "overridden": false, "countdown": false, "countdownSeconds": 0,
                 "paused": false, "waiting": tickets,
             })
         })
@@ -193,13 +238,14 @@ pub fn matchmaking(view: &MatchView, caller: &str, moderator: bool, now: f64, fe
     let sessions: Vec<Value> = view
         .lobbies
         .iter()
+        .filter(|l| !searching(l))
         .filter(|l| matches!(l.kind, "battle" | "job") || l.members.iter().any(|m| mine(m)))
         .map(|l| {
             let phase = match l.state {
-                lobby::lobbies::State::Open => "connected",
-                lobby::lobbies::State::InEvent => "ready",
-                lobby::lobbies::State::Intermission => "results",
-                lobby::lobbies::State::Gathering => "forming",
+                LobbyState::Open => "connected",
+                LobbyState::InEvent => "ready",
+                LobbyState::Intermission => "results",
+                LobbyState::Gathering => "forming",
             };
             let mut s = json!({
                 "id": l.id, "mode": l.mode, "room": false,
@@ -210,9 +256,9 @@ pub fn matchmaking(view: &MatchView, caller: &str, moderator: bool, now: f64, fe
             if let Some(host) = &l.host {
                 s["host"] = name(host).into();
             }
-            let fest_teams: Map<String, Value> = l.members.iter().filter_map(|u| Some((hex_id(u), Value::from(team_word(teams.get(u)?))))).collect();
-            if !fest_teams.is_empty() {
-                s["teams"] = Value::Object(fest_teams);
+            let picked = fest_teams(&mut l.members.iter());
+            if !picked.is_empty() {
+                s["teams"] = Value::Object(picked);
             }
             s
         })
@@ -226,11 +272,12 @@ pub fn matchmaking(view: &MatchView, caller: &str, moderator: bool, now: f64, fe
     })
 }
 
-/// A player as the launcher reads one. `here`: they play on this server now.
+/// A player as the launcher reads one. `here`: they play on this server now; else they are shown as offline, all this
+/// server knows of them.
 pub fn player(name: &str, here: bool) -> Value {
     json!({
         "id": hex_of_name(name), "nickname": name, "login": name, "friendCode": "",
-        "state": if here { "PLAYING" } else { "" }, "appId": if here { TITLE } else { "" }, "appField": "", "imageUrl": "",
+        "state": if here { "PLAYING" } else { "OFFLINE" }, "appId": if here { TITLE } else { "" }, "appField": "", "imageUrl": "",
         "isFavorite": false,
     })
 }
@@ -257,14 +304,15 @@ pub fn fests_json(all: &[Fest], now: u64) -> Value {
     json!({ "fests": all.iter().map(|f| fest_json(f, now)).collect::<Vec<_>>(), "inGame": in_game })
 }
 
-/// The standings as LinkSol's public API tells them.
+/// The standings as LinkSol's public API tells them: the results from the close only, as LinkSol's (the game has
+/// them from the end).
 pub fn standings_json(s: &Standings) -> Value {
     let list = |l: &[(String, f64)]| l.iter().map(|(t, r)| json!({ "team": team_word(t), "ratio": r })).collect::<Vec<_>>();
     let mut out = json!({ "phase": s.phase.name() });
     if let Some(m) = &s.midterm {
         out["midterm"] = list(m).into();
     }
-    if let (Some(cats), Some(points)) = (&s.categories, &s.points) {
+    if let (Some(cats), Some(points), Phase::Closed) = (&s.categories, &s.points, s.phase) {
         let categories: Map<String, Value> = Category::ALL.iter().filter_map(|c| Some((c.name().to_owned(), Value::from(list(cats.get(c)?))))).collect();
         out["final"] = json!({
             "categories": categories,
@@ -280,21 +328,44 @@ fn cache_name(n: &str) -> bool {
     (1..=31).contains(&n.len()) && n != "." && n != ".." && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
-/// The delivery cache's list of a title's folder, or `None` when it has none.
-pub fn bcat_list(root: &std::path::Path) -> Option<Value> {
+/// The delivery cache's list of a title's folder, or `None` when it has none. A file is hashed again only when its
+/// length or time changed (`hashed`). A folder or file that cannot be read is left out, and said in the log.
+pub fn bcat_list(root: &std::path::Path, hashed: &mut Hashed) -> Option<Value> {
     let mut folders: Vec<_> = std::fs::read_dir(root).ok()?.flatten().filter(|e| e.path().is_dir()).collect();
     folders.sort_by_key(|e| e.file_name());
     let mut out = Vec::new();
     for dir in folders.into_iter().take(MAX_FOLDERS) {
         let Some(name) = dir.file_name().to_str().filter(|n| cache_name(n)).map(str::to_owned) else { continue };
-        let mut files: Vec<_> = std::fs::read_dir(dir.path()).ok()?.flatten().filter(|e| e.path().is_file()).collect();
+        let mut files: Vec<_> = match std::fs::read_dir(dir.path()) {
+            Ok(list) => list.flatten().filter(|e| e.path().is_file()).collect(),
+            Err(e) => {
+                eprintln!("web: delivery cache {}: {e}", dir.path().display());
+                continue;
+            }
+        };
         files.sort_by_key(|e| e.file_name());
+        if files.len() > MAX_FILES {
+            eprintln!("web: delivery cache {}: only its first {MAX_FILES} files are listed", dir.path().display());
+        }
         let files: Vec<Value> = files
             .iter()
+            .take(MAX_FILES)
             .filter_map(|f| {
                 let n = f.file_name().to_str().filter(|n| cache_name(n))?.to_owned();
-                (f.metadata().ok()?.len() <= MAX_FILE).then_some(())?;
-                let sha = hex(&Sha256::digest(std::fs::read(f.path()).ok()?));
+                let meta = f.metadata().ok()?;
+                let (len, time) = (meta.len(), meta.modified().unwrap_or(UNIX_EPOCH));
+                if len > MAX_FILE {
+                    eprintln!("web: delivery cache {}: larger than {MAX_FILE} bytes, left out", f.path().display());
+                    return None;
+                }
+                let sha = match hashed.get(&f.path()).filter(|(l, t, _)| *l == len && *t == time) {
+                    Some((_, _, sha)) => sha.clone(),
+                    None => {
+                        let sha = hex(&Sha256::digest(std::fs::read(f.path()).ok()?));
+                        hashed.insert(f.path(), (len, time, sha.clone()));
+                        sha
+                    }
+                };
                 Some(json!({ "name": n, "sha256": sha }))
             })
             .collect();
@@ -309,11 +380,31 @@ fn hex(bytes: &[u8]) -> String {
 
 // ---- the server --------------------------------------------------------------------------------------------------------
 
+/// Runs `work` off the lobby's threads: it may wait for the database or the disk.
+async fn off<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
 impl Web {
-    pub fn new(rules: Arc<Rules>, settings: Settings) -> Self {
-        let remote = (!settings.identity_url.is_empty())
-            .then(|| seat::remote::Remote::new(&settings.identity_url, &settings.identity_internal_url, &settings.audience));
-        Web { rules, remote, settings, view: Mutex::default(), standings: Mutex::default(), bcat: Mutex::default() }
+    /// The web pages of `rules`' lobby, with `fests` read through a connection of their own.
+    pub fn new(rules: Arc<Rules>, fests: Fests, settings: Settings) -> Self {
+        let remote = (!settings.identity_url.is_empty()).then(|| {
+            seat::remote::Remote::new(&settings.identity_url, &settings.identity_internal_url, &settings.audience)
+                .also_accept(&settings.also_accept)
+                .also_issuer(&settings.also_issuer)
+        });
+        Web {
+            rules,
+            fests,
+            remote,
+            settings,
+            seen: Mutex::default(),
+            all_fests: Mutex::default(),
+            standings: Mutex::default(),
+            bcat: Mutex::default(),
+            hashed: Mutex::default(),
+            sending: Semaphore::new(FILES_AT_ONCE),
+        }
     }
 
     /// The caller, by the pass they show.
@@ -335,34 +426,57 @@ impl Web {
         self.settings.moderators.contains(&name.to_lowercase())
     }
 
-    /// What matchmaking holds, kept a moment for the next callers.
-    fn view(&self) -> Option<Arc<MatchView>> {
-        let mut kept = self.view.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, v)) = kept.as_ref().filter(|(at, _)| at.elapsed().as_secs_f64() < VIEW_SECS) {
-            return Some(v.clone());
-        }
-        let v = Arc::new(self.rules.view()?);
-        *kept = Some((Instant::now(), v.clone()));
-        Some(v)
-    }
-
-    fn standings(&self, f: &Fest, now: u64) -> Option<Standings> {
-        let mut kept = self.standings.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((_, s)) = kept.get(&f.id).filter(|(at, s)| at.elapsed().as_secs_f64() < STANDINGS_SECS && s.phase == f.phase(now)) {
+    /// What matchmaking holds and its players' picks, kept a moment for the next callers. It waits for the lobby and
+    /// the database: call it off the lobby's threads.
+    fn seen(&self) -> Option<Arc<Seen>> {
+        if let Some((_, s)) = self.seen.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(at, _)| at.elapsed().as_secs_f64() < VIEW_SECS) {
             return Some(s.clone());
         }
-        let s = self.rules.fests.standings(f, now).ok()?;
-        kept.insert(f.id.clone(), (Instant::now(), s.clone()));
+        let view = self.rules.view()?;
+        let now = secs();
+        let fest = self.fests.running(now).ok().flatten();
+        let teams = match &fest {
+            Some(f) => {
+                let tickets = view.queues.iter().flat_map(|q| q.tickets.iter().flat_map(|t| std::iter::once(&t.user).chain(&t.members)));
+                let users: Vec<String> = tickets.chain(view.lobbies.iter().flat_map(|l| &l.members)).cloned().collect();
+                self.fests.entries(&f.id, &users).unwrap_or_default()
+            }
+            None => HashMap::new(),
+        };
+        let s = Arc::new(Seen { view, fest, teams });
+        *self.seen.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), s.clone()));
         Some(s)
     }
 
+    /// The festivals that are on, kept a while. Off the lobby's threads.
+    fn all_fests(&self) -> Option<Arc<Vec<Fest>>> {
+        if let Some((_, all)) = self.all_fests.lock().unwrap_or_else(|p| p.into_inner()).as_ref().filter(|(at, _)| at.elapsed().as_secs_f64() < FESTS_SECS) {
+            return Some(all.clone());
+        }
+        let all = Arc::new(self.fests.all().ok()?.into_iter().filter(|f| f.enabled).collect::<Vec<_>>());
+        *self.all_fests.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), all.clone()));
+        Some(all)
+    }
+
+    /// A festival's standings, kept a while. Off the lobby's threads.
+    fn standings(&self, f: &Fest, now: u64) -> Option<Standings> {
+        let kept = self.standings.lock().unwrap_or_else(|p| p.into_inner()).get(&f.id).cloned();
+        if let Some((_, s)) = kept.filter(|(at, s)| at.elapsed().as_secs_f64() < STANDINGS_SECS && s.phase == f.phase(now)) {
+            return Some(s);
+        }
+        let s = self.fests.standings(f, now).ok()?;
+        self.standings.lock().unwrap_or_else(|p| p.into_inner()).insert(f.id.clone(), (Instant::now(), s.clone()));
+        Some(s)
+    }
+
+    /// The delivery cache's list of `title`, kept a while. Off the lobby's threads: one caller makes it, the others wait.
     fn bcat_list(&self, title: &str) -> Option<Value> {
         let root = self.settings.bcat.as_ref()?.join(title);
         let mut kept = self.bcat.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((_, _, v)) = kept.as_ref().filter(|(at, t, _)| t == title && at.elapsed().as_secs_f64() < BCAT_SECS) {
             return Some(v.clone());
         }
-        let v = bcat_list(&root)?;
+        let v = bcat_list(&root, &mut self.hashed.lock().unwrap_or_else(|p| p.into_inner()))?;
         *kept = Some((Instant::now(), title.to_owned(), v.clone()));
         Some(v)
     }
@@ -373,20 +487,16 @@ async fn mm_data(State(w): State<Arc<Web>>, headers: HeaderMap) -> Response {
         Ok(c) => c,
         Err(r) => return r,
     };
-    let Some(view) = w.view() else { return error(StatusCode::SERVICE_UNAVAILABLE, "The lobby is starting.") };
-    let now = secs();
-    let fest = w.rules.fests.running(now).ok().flatten();
-    let mut teams = HashMap::new();
-    if let Some(f) = &fest {
-        let users = view.queues.iter().flat_map(|q| q.tickets.iter().flat_map(|t| std::iter::once(&t.user).chain(&t.members)));
-        for u in users.chain(view.lobbies.iter().flat_map(|l| &l.members)) {
-            if let Ok(Some((team, _))) = w.rules.fests.entry(&f.id, u) {
-                teams.insert(u.clone(), team);
-            }
-        }
-    }
+    let Some(Some(seen)) = off({
+        let w = w.clone();
+        move || w.seen()
+    })
+    .await
+    else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "The lobby is starting.");
+    };
     let moderator = w.moderator(&caller.name);
-    Json(matchmaking(&view, &caller.name, moderator, now as f64, fest.as_ref(), &teams)).into_response()
+    Json(matchmaking(&seen.view, &caller.name, moderator, secs() as f64, seen.fest.as_ref(), &seen.teams)).into_response()
 }
 
 async fn mm_action(State(w): State<Arc<Web>>, headers: HeaderMap) -> Response {
@@ -413,7 +523,13 @@ async fn friends(State(w): State<Arc<Web>>, headers: HeaderMap) -> Response {
         Ok(n) => n,
         Err(e) => return error(StatusCode::BAD_GATEWAY, &format!("Infinity's friends could not be read: {e}")),
     };
-    let here: Vec<String> = w.view().map(|v| v.names.values().map(|n| n.to_lowercase()).collect()).unwrap_or_default();
+    let seen = off({
+        let w = w.clone();
+        move || w.seen()
+    })
+    .await
+    .flatten();
+    let here: Vec<String> = seen.map(|s| s.view.names.values().map(|n| n.to_lowercase()).collect()).unwrap_or_default();
     let list: Vec<Value> = names.iter().map(|n| player(n, here.contains(&n.to_lowercase()))).collect();
     Json(json!({ "friends": list })).into_response()
 }
@@ -448,7 +564,13 @@ async fn bcat(State(w): State<Arc<Web>>, headers: HeaderMap, Path(title): Path<S
     if title.len() != 16 || !title.bytes().all(|b| b.is_ascii_hexdigit()) {
         return error(StatusCode::BAD_REQUEST, "A title is 16 hexadecimal digits.");
     }
-    match w.bcat_list(&title) {
+    let list = off({
+        let w = w.clone();
+        move || w.bcat_list(&title)
+    })
+    .await
+    .flatten();
+    match list {
         Some(v) => Json(v).into_response(),
         None => error(StatusCode::NOT_FOUND, "Nothing is delivered for that title."),
     }
@@ -462,31 +584,46 @@ async fn bcat_file(State(w): State<Arc<Web>>, headers: HeaderMap, Path((title, d
     let ok = title.len() == 16 && title.bytes().all(|b| b.is_ascii_hexdigit()) && cache_name(&dir) && cache_name(&file);
     let Some(root) = w.settings.bcat.as_ref().filter(|_| ok) else { return error(StatusCode::NOT_FOUND, "No such file.") };
     let path = root.join(title).join(dir).join(file);
-    match std::fs::metadata(&path) {
-        Ok(m) if m.is_file() && m.len() <= MAX_FILE => match std::fs::read(&path) {
-            Ok(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
-            Err(_) => error(StatusCode::NOT_FOUND, "No such file."),
-        },
-        _ => error(StatusCode::NOT_FOUND, "No such file."),
+    // A few at once: each is read whole, up to 16 MiB.
+    let Ok(_sending) = w.sending.acquire().await else { return error(StatusCode::SERVICE_UNAVAILABLE, "Not available now.") };
+    let read = off(move || match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() && m.len() <= MAX_FILE => std::fs::read(&path).ok(),
+        _ => None,
+    });
+    match read.await.flatten() {
+        Some(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+        None => error(StatusCode::NOT_FOUND, "No such file."),
     }
 }
 
 async fn public_fests(State(w): State<Arc<Web>>) -> Response {
-    match w.rules.fests.all() {
-        Ok(all) => Json(fests_json(&all.into_iter().filter(|f| f.enabled).collect::<Vec<_>>(), secs())).into_response(),
-        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "Not available now."),
+    let all = off({
+        let w = w.clone();
+        move || w.all_fests()
+    })
+    .await
+    .flatten();
+    match all {
+        Some(all) => Json(fests_json(&all, secs())).into_response(),
+        None => error(StatusCode::SERVICE_UNAVAILABLE, "Not available now."),
     }
 }
 
 async fn public_fest(State(w): State<Arc<Web>>, Path(id): Path<String>) -> Response {
     let now = secs();
-    match w.rules.fests.get(&id) {
-        Ok(Some(f)) if f.enabled => {
+    let found = off({
+        let w = w.clone();
+        move || {
+            let f = w.all_fests()?.iter().find(|f| f.id == id)?.clone();
             let standings = w.standings(&f, now).unwrap_or(Standings { phase: f.phase(now), ..Standings::default() });
-            Json(json!({ "fest": fest_json(&f, now), "standings": standings_json(&standings) })).into_response()
+            Some((f, standings))
         }
-        Ok(_) => error(StatusCode::NOT_FOUND, "No such festival."),
-        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "Not available now."),
+    })
+    .await
+    .flatten();
+    match found {
+        Some((f, standings)) => Json(json!({ "fest": fest_json(&f, now), "standings": standings_json(&standings) })).into_response(),
+        None => error(StatusCode::NOT_FOUND, "No such festival."),
     }
 }
 
@@ -511,7 +648,11 @@ pub fn router(web: Arc<Web>) -> Router {
 /// Serves the web pages until the program ends.
 pub async fn serve(rules: Arc<Rules>, settings: Settings) -> Result<(), String> {
     let addr: SocketAddr = settings.listen.parse().map_err(|e| format!("INKYPAINTMP_WEB_LISTEN {}: {e}", settings.listen))?;
-    let web = Arc::new(Web::new(rules, settings));
+    let fests = {
+        let rules = rules.clone();
+        off(move || rules.fests.db.reader()).await.ok_or("web: the database")?.map_err(|(_, why)| format!("web: the database: {why}"))?
+    };
+    let web = Arc::new(Web::new(rules, Fests::new(fests), settings));
     if let Some(remote) = &web.remote {
         if let Err(e) = remote.refresh(UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis() as u64)).await {
             eprintln!("web: identity keys: {e} (asked again with the first pass)");
@@ -522,11 +663,10 @@ pub async fn serve(rules: Arc<Rules>, settings: Settings) -> Result<(), String> 
     axum::serve(listener, router(web)).await.map_err(|e| format!("web: {e}"))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inkypaintmp_rules::fest::{Keys, Phase, Team};
+    use inkypaintmp_rules::fest::{Keys, Team};
     use lobby::{LobbyView, QueueView, TicketView};
 
     /// A player's lobby user id, as the seat gives it and the game keeps it (31 characters).
@@ -534,14 +674,13 @@ mod tests {
         lobby::users::ticket_user_id(name)[..31].to_owned()
     }
 
-    fn view() -> MatchView {
-        let (ana, bia, cid) = (uid("Ana"), uid("Bia"), uid("Cid"));
-        let lobby = |id: &str, kind: &'static str, members: &[&str]| LobbyView {
+    fn lobby_of(id: &str, kind: &'static str, state: LobbyState, members: &[&str]) -> LobbyView {
+        LobbyView {
             id: id.into(),
             mode: "regular_match_config".into(),
             kind,
             room: false,
-            state: lobby::lobbies::State::InEvent,
+            state,
             capacity: 8,
             members: members.iter().map(|m| (*m).to_owned()).collect(),
             connecting: vec![],
@@ -550,14 +689,22 @@ mod tests {
             created: 1_800_000_000.0,
             started_at: None,
             ended_at: None,
-        };
+        }
+    }
+
+    fn view() -> MatchView {
+        let (ana, bia, cid) = (uid("Ana"), uid("Bia"), uid("Cid"));
         MatchView {
             queues: vec![QueueView {
                 mode: "fest_match_regular_normal_config".into(),
                 size: 8,
                 tickets: vec![TicketView { id: "t1".into(), user: ana.clone(), members: vec![bia.clone()], since: 1_800_000_000.0 }],
             }],
-            lobbies: vec![lobby("l1", "battle", &[&cid]), lobby("l2", "private-battle", &[&bia]), lobby("l3", "party", &[&ana])],
+            lobbies: vec![
+                lobby_of("l1", "battle", LobbyState::InEvent, &[&cid]),
+                lobby_of("l2", "private-battle", LobbyState::InEvent, &[&bia]),
+                lobby_of("l3", "party", LobbyState::InEvent, &[&ana]),
+            ],
             names: [(&ana, "Ana"), (&bia, "Bia"), (&cid, "Cid")].map(|(u, n)| (u.clone(), n.to_owned())).into_iter().collect(),
         }
     }
@@ -576,6 +723,7 @@ mod tests {
         assert_eq!(hex_id(&uid("Ana")), hex_of_name("Ana"));
         assert_eq!(hex_of_name("Ana").len(), 16);
         assert_eq!(player("Ana", true)["id"], hex_of_name("Ana"));
+        assert_eq!(player("Ana", false)["state"], "OFFLINE");
     }
 
     #[test]
@@ -599,6 +747,23 @@ mod tests {
         assert_eq!(out["names"][hex_id(&cid)]["nickname"], "Cid");
         let moderated = matchmaking(&v, "Cid", true, 1_800_000_010.0, None, &HashMap::new());
         assert_eq!(moderated["modes"][0]["waiting"][0]["id"], "t1");
+    }
+
+    /// What a real lobby holds while players search: a lobby that gathers them, with no search left in the queue.
+    #[test]
+    fn players_in_a_gathering_lobby_are_shown_searching() {
+        let (ana, bia) = (uid("Ana"), uid("Bia"));
+        let v = MatchView {
+            queues: vec![],
+            lobbies: vec![lobby_of("g1", "battle", LobbyState::Gathering, &[&ana, &bia])],
+            names: BTreeMap::new(),
+        };
+        let out = matchmaking(&v, "Ana", false, 1_800_000_030.0, None, &HashMap::new());
+        assert_eq!(out["waiting"], 2);
+        assert_eq!(out["modes"][0]["mode"], "regular_match_config");
+        assert_eq!(out["modes"][0]["waiting"].as_array().unwrap().len(), 2);
+        assert_eq!(out["modes"][0]["waiting"][1]["waitingForSeconds"], 30);
+        assert!(out["sessions"].as_array().unwrap().is_empty(), "a search is no session");
     }
 
     #[test]
@@ -637,6 +802,8 @@ mod tests {
         assert_eq!(out["final"]["categories"]["PlayerCount"][0]["team"], "Bravo");
         assert_eq!(out["midterm"][1]["ratio"], 0.5);
         assert!(standings_json(&Standings::default()).get("final").is_none());
+        // While it is counted, the game has the results; the web, as LinkSol's, from the close.
+        assert!(standings_json(&Standings { phase: Phase::Counting, ..s }).get("final").is_none());
     }
 
     #[test]
@@ -646,10 +813,13 @@ mod tests {
         std::fs::create_dir_all(root.join("us-default")).unwrap();
         std::fs::create_dir_all(root.join("bad name")).unwrap();
         std::fs::write(root.join("us-default").join("none.txt"), b"x").unwrap();
-        let list = bcat_list(&root).unwrap();
+        let mut hashed = Hashed::new();
+        let list = bcat_list(&root, &mut hashed).unwrap();
+        assert_eq!(hashed.len(), 1, "hashed once, and kept");
+        assert_eq!(bcat_list(&root, &mut hashed).unwrap(), list);
         std::fs::remove_dir_all(&root).unwrap();
         assert_eq!(list["directories"].as_array().unwrap().len(), 1);
         assert_eq!(list["directories"][0]["files"][0]["sha256"], hex(&Sha256::digest(b"x")));
-        assert!(bcat_list(std::path::Path::new("no such folder here")).is_none());
+        assert!(bcat_list(std::path::Path::new("no such folder here"), &mut hashed).is_none());
     }
 }

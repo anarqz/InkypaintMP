@@ -94,13 +94,15 @@ pub struct Db {
     open: Arc<Mutex<Option<Connection>>>,
     /// The files that the log has named already as left behind.
     named: Arc<Mutex<HashSet<String>>>,
+    /// A connection that only reads ([`Db::reader`]).
+    read_only: bool,
 }
 
 impl Default for Db {
     /// The server's. A test's is in memory.
     fn default() -> Self {
         if cfg!(test) {
-            return Self { dir: None, open: Arc::default(), named: Arc::default() };
+            return Self { dir: None, open: Arc::default(), named: Arc::default(), read_only: false };
         }
         Self::at(std::env::var_os(crate::PRODUCT.env("SAVES")).map_or_else(|| "saves".into(), PathBuf::from))
     }
@@ -108,7 +110,17 @@ impl Default for Db {
 
 impl Db {
     pub fn at(dir: PathBuf) -> Self {
-        Self { dir: Some(dir), open: Arc::default(), named: Arc::default() }
+        Self { dir: Some(dir), open: Arc::default(), named: Arc::default(), read_only: false }
+    }
+
+    /// The same database through a connection of its own that only reads: for the web pages, whose callers then never
+    /// wait for the game's calls, nor these for them. It is made, with its tables, first. One in memory is the same one.
+    pub fn reader(&self) -> Result<Self, Refused> {
+        self.with(|_| Ok(()))?;
+        if self.dir.is_none() {
+            return Ok(self.clone());
+        }
+        Ok(Self { dir: self.dir.clone(), open: Arc::default(), named: self.named.clone(), read_only: true })
     }
 
     /// The database's file, if it is in one.
@@ -123,13 +135,19 @@ impl Db {
             *open = Some(self.connect().map_err(failed)?);
         }
         let connection = open.as_mut().expect("just opened");
-        let all = connection.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+        let behavior = if self.read_only { TransactionBehavior::Deferred } else { TransactionBehavior::Immediate };
+        let all = connection.transaction_with_behavior(behavior).map_err(failed)?;
         let done = work(&all)?;
         all.commit().map_err(failed)?;
         Ok(done)
     }
 
     fn connect(&self) -> rusqlite::Result<Connection> {
+        if let (true, Some(file)) = (self.read_only, self.file()) {
+            let c = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+            c.busy_timeout(Duration::from_secs(1))?;
+            return Ok(c);
+        }
         let mut c = match (&self.dir, self.file()) {
             (Some(dir), Some(file)) => {
                 std::fs::create_dir_all(dir).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;

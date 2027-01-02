@@ -9,7 +9,8 @@
 //! it opens (players pick a team), starts, is halfway (the report of the first half, and Tricolor battles), ends
 //! (results are counted) and closes. The game shows one only with its pack, the festival's words and pictures in the
 //! delivery cache, whose keys it is given part by part ([`Fests::keys`]). A festival without a pack is one of the web
-//! alone: its teams are picked and its results told there, as LinkSol Network's festivals of Discord alone are.
+//! alone: it is shown there with its results, as LinkSol Network's festivals of Discord alone are. Nobody picks a team
+//! in one (the game picks, and the web pages take no picks), so its votes are 0.
 //!
 //! Its results are told in LinkSol's categories ([`Category`]): the votes, the open battles, the pro battles and
 //! Tricolor, each a share of 1 for each team, and the conch shells, which no server sees and so are 0.
@@ -264,7 +265,6 @@ pub struct Standings {
     pub winner: Option<String>,
 }
 
-
 /// `counts` as shares of 1, in the festival's teams' order, with four decimals as LinkSol's. All 0 when there is nothing.
 fn shares(teams: &[&str], counts: &HashMap<String, f64>) -> Shares {
     let total: f64 = teams.iter().map(|t| counts.get(*t).copied().unwrap_or(0.0)).sum();
@@ -284,21 +284,54 @@ fn ranked(list: &Shares) -> Vec<&str> {
     order.into_iter().map(|(t, _)| t.as_str()).collect()
 }
 
-/// What kind of festival battle a match was, by what the game wrote of it.
-fn match_kind(fields: &Fields) -> &'static str {
-    let text = |k: &str| fields.get(k).map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| format!("{v:?}"))).unwrap_or_default().to_ascii_lowercase();
-    let said = ["fest_match_type", "game_mode", "mode", "event_type"].map(text).join(" ");
-    if said.contains("tricolor") || said.contains("tri_color") {
-        "tricolor"
-    } else if said.contains("challenge") || said.contains("pro") {
-        "challenge"
+/// What kind of festival battle a session's matches are, by its config: `regular`, `challenge` (pro) or `tricolor`.
+/// `None`: the session is no festival battle's (a private battle, a party, any other mode), whose matches never count.
+pub fn kind_of(config: &str) -> Option<&'static str> {
+    let config = config.to_ascii_lowercase();
+    if !config.starts_with("fest_match") {
+        None
+    } else if config.contains("tricolor") {
+        Some("tricolor")
+    } else if config.contains("challenge") {
+        Some("challenge")
     } else {
-        "regular"
+        Some("regular")
     }
 }
 
+/// The kind of big win a match's `event_type` says, as it is told in the news: `10x`, `100x`, `333x` (any number of
+/// up to four digits and an x). Anything else is no big win: the names every game reads never take a console's text.
+pub fn big_win(event: &str) -> Option<String> {
+    let e = event.trim().to_ascii_lowercase();
+    let digits = e.strip_suffix('x')?;
+    ((1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())).then_some(e)
+}
+
+/// Whether a match's name may be kept and told: it goes into names every game reads (`.../breakingNews/<name>`).
+pub fn match_name(name: &str) -> bool {
+    (1..=96).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+/// A festival match that ended, as the server saw it. The referee makes it from its session's config and members and
+/// from what most reports agree on, not from what one console wrote.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Played {
+    /// The festival the match said it was of.
+    pub fest: String,
+    /// Its name in the session's documents.
+    pub request: String,
+    /// `regular`, `challenge` or `tricolor`: [`kind_of`] its session's config.
+    pub kind: &'static str,
+    /// The members in each slot (`team1`, `team2`, `team3`), as the lobby knows them. Nobody else.
+    pub slots: [Vec<String>; 3],
+    /// The slot that won, as most reports say it.
+    pub won: Option<usize>,
+    /// Its kind of big win ([`big_win`]), if one.
+    pub event: Option<String>,
+}
+
 /// The players of a match's slot (`team1`, `team2`, `team3`).
-fn slot(fields: &Fields, name: &str) -> Vec<String> {
+pub fn slot(fields: &Fields, name: &str) -> Vec<String> {
     let Some(Value::Map(teams)) = fields.get("teams") else { return Vec::new() };
     match teams.get(name) {
         Some(Value::List(players)) => players.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
@@ -331,7 +364,7 @@ fn score(v: &Value) -> Option<f64> {
 
 /// The slot that won, by the match's `team_result`: a name, a list of the slots' scores, or a map of them. `None` when
 /// it says no one, or two are level.
-fn winning_slot(result: Option<&Value>) -> Option<usize> {
+pub fn winning_slot(result: Option<&Value>) -> Option<usize> {
     let slot_of = |s: &str| {
         let s = s.trim().to_ascii_lowercase();
         ["team1", "team2", "team3"].iter().position(|t| *t == s).or_else(|| TEAMS.iter().position(|t| *t == s))
@@ -456,19 +489,37 @@ impl Fests {
         Ok(self.get(id)?.filter(|f| f.in_game() && f.phase(now) >= Phase::Announced))
     }
 
-    /// A player's pick, the first one: a later one answers it.
-    pub fn pick(&self, fest: &Fest, user: &str, team: &str, region: &str, now: u64) -> Result<(String, bool), Refused> {
+    /// A player's pick, the first one: a later one answers it. Returns the team and region kept, and whether they are
+    /// new. A region is kept as a short word of letters and digits, whatever the game sends.
+    pub fn pick(&self, fest: &Fest, user: &str, team: &str, region: &str, now: u64) -> Result<(String, String, bool), Refused> {
         let Some(team) = fest.team(team) else { return Err(db::invalid("no such team")) };
         let phase = fest.phase(now);
         if !fest.enabled || !(Phase::Announced..Phase::Counting).contains(&phase) {
             return Err((code::FAILED_PRECONDITION, "the festival takes no picks now".into()));
         }
+        let region: String = region.chars().filter(char::is_ascii_alphanumeric).take(8).collect();
         self.db.with(|t| {
             let made = t
                 .execute("INSERT INTO fest_entries VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING", params![fest.id, user, team, region, now as i64])
                 .map_err(db::failed)?;
-            let team: String = t.query_row("SELECT team FROM fest_entries WHERE fest = ?1 AND user = ?2", [&fest.id, user], |r| r.get(0)).map_err(db::failed)?;
-            Ok((team, made > 0))
+            let (team, region) = t
+                .query_row("SELECT team, region FROM fest_entries WHERE fest = ?1 AND user = ?2", [&fest.id, user], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(db::failed)?;
+            Ok((team, region, made > 0))
+        })
+    }
+
+    /// The picks of `users` (lobby user ids, whole or as the game keeps them), by the id as given.
+    pub fn entries(&self, fest: &str, users: &[String]) -> Result<HashMap<String, String>, Refused> {
+        self.db.with(|t| {
+            let mut q = t.prepare_cached("SELECT team FROM fest_entries WHERE fest = ?1 AND user = ?2").map_err(db::failed)?;
+            let mut out = HashMap::new();
+            for u in users {
+                if let Some(team) = q.query_row(params![fest, users::tail(u)], |r| r.get::<_, String>(0)).optional().map_err(db::failed)? {
+                    out.insert(u.clone(), team);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -481,70 +532,76 @@ impl Fests {
         })
     }
 
-    /// Counts a match that ended, by its result's fields: once, when it was of a festival the server runs.
-    pub fn count(&self, fields: &Fields, now: u64) -> Result<bool, Refused> {
-        let text = |k: &str| fields.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_owned();
-        let (id, request) = (text("fest_id"), text("request_id"));
-        if id.is_empty() || request.is_empty() {
+    /// Counts a festival match that ended: once, when it was of the festival the server runs, in its battles' part of
+    /// it, and played by its slots' teams. True: it was counted now.
+    ///
+    /// Each slot is the team most of its players picked; a slot whose players are level has none. The winning slot's
+    /// team wins, unless another slot is of the same team too (a match of one team against itself shows nothing of
+    /// the teams) or the slot has none.
+    pub fn count(&self, m: &Played, now: u64) -> Result<bool, Refused> {
+        let needed = if m.kind == "tricolor" { 3 } else { 2 };
+        if !match_name(&m.request) || m.slots[..needed].iter().any(Vec::is_empty) {
             return Ok(false);
         }
-        let Some(fest) = self.get(&id)? else { return Ok(false) };
-        let phase = fest.phase(now);
-        if !fest.enabled || !(Phase::FirstHalf..Phase::Counting).contains(&phase) {
-            return Ok(false);
-        }
-        let kind = match match_kind(fields) {
-            // Tricolor battles are of the second half.
-            "tricolor" if phase < Phase::SecondHalf => return Ok(false),
-            k => k,
-        };
-        let picks: HashMap<String, String> = self.db.with(|t| {
-            let mut q = t.prepare("SELECT user, team FROM fest_entries WHERE fest = ?1").map_err(db::failed)?;
-            let all = q.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db::failed)?.collect::<rusqlite::Result<_>>().map_err(db::failed);
-            all
-        })?;
-        let pick_of = |user: &str| picks.get(users::tail(user)).or_else(|| picks.get(user)).cloned();
-        // Each slot is the team most of its players picked.
-        let mut slot_team: [Option<String>; 3] = Default::default();
-        let mut played: Vec<(String, String, usize)> = Vec::new();
-        for (i, name) in ["team1", "team2", "team3"].iter().enumerate() {
-            let players = slot(fields, name);
-            let mut votes: BTreeMap<String, usize> = BTreeMap::new();
-            for p in &players {
-                if let Some(t) = pick_of(p) {
-                    *votes.entry(t).or_default() += 1;
-                }
-            }
-            slot_team[i] = votes.iter().max_by_key(|(_, n)| **n).map(|(t, _)| t.clone());
-            played.extend(players.iter().map(|p| (users::tail(p).to_owned(), pick_of(p).unwrap_or_default(), i)));
-        }
-        if played.is_empty() {
-            return Ok(false);
-        }
-        let won = winning_slot(fields.get("team_result"));
-        let winner = won.and_then(|s| slot_team[s].clone()).unwrap_or_default();
-        let event = text("event_type");
-        let news = if !winner.is_empty() && !matches!(event.as_str(), "" | "0" | "Normal" | "normal") { event } else { String::new() };
         self.db.with(|t| {
+            let Some(fest) = Self::of(t, m.fest.trim())? else { return Ok(false) };
+            let phase = fest.phase(now);
+            if !fest.enabled || !(Phase::FirstHalf..Phase::Counting).contains(&phase) || (m.kind == "tricolor" && phase < Phase::SecondHalf) {
+                // Tricolor battles are of the second half.
+                return Ok(false);
+            }
+            let mut q = t.prepare_cached("SELECT team FROM fest_entries WHERE fest = ?1 AND user = ?2").map_err(db::failed)?;
+            let mut slot_team: [Option<String>; 3] = Default::default();
+            let mut played: Vec<(String, Option<String>, usize)> = Vec::new();
+            for (i, players) in m.slots.iter().enumerate().take(needed) {
+                let mut votes: BTreeMap<String, usize> = BTreeMap::new();
+                for p in players {
+                    let user = users::tail(p).to_owned();
+                    if played.iter().any(|(u, _, _)| *u == user) {
+                        continue;
+                    }
+                    let pick: Option<String> = q.query_row(params![fest.id, user], |r| r.get(0)).optional().map_err(db::failed)?;
+                    if let Some(team) = &pick {
+                        *votes.entry(team.clone()).or_default() += 1;
+                    }
+                    played.push((user, pick, i));
+                }
+                let top = votes.values().copied().max().unwrap_or(0);
+                let mut at_top = votes.iter().filter(|(_, n)| **n == top);
+                slot_team[i] = match (at_top.next(), at_top.next()) {
+                    (Some((team, _)), None) => Some(team.clone()),
+                    _ => None,
+                };
+            }
+            drop(q);
+            let winner = m
+                .won
+                .filter(|s| *s < needed)
+                .and_then(|s| slot_team[s].clone().filter(|team| (0..needed).filter(|o| slot_team[*o].as_ref() == Some(team)).count() == 1))
+                .unwrap_or_default();
+            let news = m.event.clone().filter(|_| !winner.is_empty()).unwrap_or_default();
             let made = t
-                .execute("INSERT INTO fest_matches VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING", params![id, request, kind, winner, news, now as i64])
+                .execute(
+                    "INSERT INTO fest_matches VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+                    params![fest.id, m.request, m.kind, winner, news, now as i64],
+                )
                 .map_err(db::failed)?;
             if made == 0 {
                 return Ok(false);
             }
-            for (user, team, s) in &played {
-                let team = if team.is_empty() { slot_team[*s].clone().unwrap_or_default() } else { team.clone() };
-                t.execute(
-                    "INSERT INTO fest_plays VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
-                    params![id, request, user, team, i64::from(won == Some(*s))],
-                )
-                .map_err(db::failed)?;
+            for (user, pick, s) in &played {
+                let team = pick.clone().or_else(|| slot_team[*s].clone()).unwrap_or_default();
+                let won = !winner.is_empty() && m.won == Some(*s);
+                t.execute("INSERT INTO fest_plays VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING", params![fest.id, m.request, user, team, i64::from(won)])
+                    .map_err(db::failed)?;
             }
             Ok(true)
         })
     }
 
-    /// The count of a festival at `now`: its halfway report from halfway, its results once it has ended.
+    /// The count of a festival at `now`: its halfway report from halfway, its results once it has ended. Nothing is
+    /// counted after the end, so the results do not change then. (LinkSol's web shows them only from the close:
+    /// the web pages hold them back till then.)
     pub fn standings(&self, fest: &Fest, now: u64) -> Result<Standings, Refused> {
         let phase = fest.phase(now);
         let mut out = Standings { phase, ..Standings::default() };
@@ -587,7 +644,7 @@ impl Fests {
             }
         }
         out.midterm = Some(shares(&teams, &first));
-        if phase < Phase::Closed {
+        if phase < Phase::Counting {
             return Ok(out);
         }
         let all = counts(end)?;
@@ -634,14 +691,14 @@ impl Fests {
         }
         if phase >= Phase::Counting {
             out.winners = k.winners.clone();
-            // Counted at the end; a tie has none.
-            out.winning_team = self.counted(fest, fest.times[4].max(now))?.winner.unwrap_or_default();
+            // A tie has none.
+            out.winning_team = self.counted(fest, now)?.winner.unwrap_or_default();
         }
         Ok(out)
     }
 
-    /// The latest big wins, the latest first.
-    pub fn news(&self, fest: &str) -> Result<Vec<toyohr::FestNews>, Refused> {
+    /// The latest big wins of `tenant`'s festival, the latest first.
+    pub fn news(&self, tenant: &str, fest: &str) -> Result<Vec<toyohr::FestNews>, Refused> {
         self.db.with(|t| {
             let mut q = t
                 .prepare("SELECT request, winner, news FROM fest_matches WHERE fest = ?1 AND news != '' ORDER BY at DESC, request LIMIT ?2")
@@ -652,7 +709,7 @@ impl Fests {
             for (request, team, kind) in rows {
                 let mut q = t.prepare("SELECT user FROM fest_plays WHERE fest = ?1 AND request = ?2 AND won = 1 ORDER BY user").map_err(db::failed)?;
                 let winners = q.query_map([fest, &request], |r| r.get(0)).map_err(db::failed)?.collect::<rusqlite::Result<_>>().map_err(db::failed)?;
-                out.push(toyohr::FestNews { name: format!("{}/fests/{fest}/breakingNews/{request}", crate::TENANT), winners, team, kind });
+                out.push(toyohr::FestNews { name: format!("{tenant}/fests/{fest}/breakingNews/{request}"), winners, team, kind });
             }
             Ok(out)
         })
@@ -678,8 +735,8 @@ impl Fests {
             toyohr::CREATE_FEST_ENTRY => (|| {
                 let pick = toyohr::fest_pick(body).map_err(bad)?;
                 let Some(fest) = self.asked(&pick.parent, now)? else { return Err((code::FAILED_PRECONDITION, "no such festival now".into())) };
-                let (team, _) = self.pick(&fest, users::tail(user), &pick.team, &pick.region, now)?;
-                Ok(toyohr::fest_entry(tenant, &fest.id, users::tail(user), &team, &pick.region))
+                let (team, region, _) = self.pick(&fest, users::tail(user), &pick.team, &pick.region, now)?;
+                Ok(toyohr::fest_entry(tenant, &fest.id, users::tail(user), &team, &region))
             })(),
             toyohr::GET_FEST_ENTRY => (|| {
                 let name = toyohr::asked_fest_name(body).map_err(bad)?;
@@ -706,7 +763,7 @@ impl Fests {
             toyohr::FEST_BREAKING_NEWS => (|| {
                 let name = toyohr::asked_fest_name(body).map_err(bad)?;
                 match self.asked(&name, now)? {
-                    Some(fest) => Ok(toyohr::fest_news(tenant, &self.news(&fest.id)?)),
+                    Some(fest) => Ok(toyohr::fest_news(tenant, &self.news(tenant, &fest.id)?)),
                     None => Ok(Vec::new()),
                 }
             })(),
@@ -721,7 +778,8 @@ impl Fests {
 ///
 /// - `fest list`: every festival, its times and where it is in them;
 /// - `fest show <id>`: one, with what its count says so far. Its keys are never shown, only whether each is there;
-/// - `fest put <file>`: makes a festival, or changes one, from a file of `key = value` lines ([`from_text`]);
+/// - `fest put <file>`: makes a festival, or changes one, from a file of `key = value` lines ([`from_text`]). One with a
+///   pack needs `--with-pack` too: every game is told of it and fetches the pack, which InkypaintMP's mod cannot get yet;
 /// - `fest remove <id>`: takes one away, with its picks and matches.
 pub fn run(args: &[&str], now: u64) -> Result<String, String> {
     let fests = Fests::new(Db::default());
@@ -759,10 +817,16 @@ pub fn run(args: &[&str], now: u64) -> Result<String, String> {
             }
             Ok(out.join("\n"))
         }
-        ["put", file] => {
+        ["put", file] | ["put", file, "--with-pack"] => {
             let text = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
             let f = from_text(&text)?;
             f.check()?;
+            // Every game would fetch the pack: only where it can get it. The mod does not get the delivery cache yet.
+            if f.in_game() && args.len() < 3 {
+                return Err("a festival with a pack is told to every game, which then needs the pack in its delivery cache: \
+                            InkypaintMP's mod does not fetch it yet. Give --with-pack only when the players' games have it"
+                    .into());
+            }
             fests.put(&f, now).map_err(why)?;
             Ok(format!("kept: {}", summary(&f, now)))
         }
@@ -770,7 +834,7 @@ pub fn run(args: &[&str], now: u64) -> Result<String, String> {
             true => Ok(format!("{id} is taken away")),
             false => Err(format!("no festival {id}")),
         },
-        _ => Err("fest list | fest show <id> | fest put <file> | fest remove <id>".into()),
+        _ => Err("fest list | fest show <id> | fest put <file> [--with-pack] | fest remove <id>".into()),
     }
 }
 
@@ -783,18 +847,21 @@ fn summary(f: &Fest, now: u64) -> String {
 /// A time: seconds since 1970, or `2027-01-10T16:00:00Z`.
 pub fn time(text: &str) -> Result<u64, String> {
     let t = text.trim();
-    if let Ok(secs) = t.parse::<u64>() {
-        return Ok(secs);
-    }
     let bad = || format!("{t}: a time is seconds since 1970 or as 2027-01-10T16:00:00Z");
+    if let Ok(secs) = t.parse::<u64>() {
+        // Milliseconds would be a time thousands of years ahead.
+        return if secs < 100_000_000_000 { Ok(secs) } else { Err(bad()) };
+    }
     let t = t.strip_suffix('Z').ok_or_else(bad)?;
     let (date, clock) = t.split_once('T').ok_or_else(bad)?;
-    let num = |s: &str| s.parse::<i64>().map_err(|_| bad());
+    let num = |s: &str| if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) { s.parse::<i64>().map_err(|_| bad()) } else { Err(bad()) };
     let d: Vec<&str> = date.split('-').collect();
     let c: Vec<&str> = clock.split(':').collect();
     let ([y, m, day], [h, min, s]) = (d.as_slice(), c.as_slice()) else { return Err(bad()) };
     let (y, m, day, h, min, s) = (num(y)?, num(m)?, num(day)?, num(h)?, num(min)?, num(s)?);
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || h > 23 || min > 59 || s > 59 || y < 1970 {
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days_in = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&m) || day < 1 || day > days_in[(m - 1) as usize] || h > 23 || min > 59 || s > 59 || !(1970..=9999).contains(&y) {
         return Err(bad());
     }
     // Days from a date, in years that begin in March.
@@ -904,15 +971,15 @@ mod tests {
         Fests::new(db)
     }
 
-    fn verdict(fest: &str, request: &str, slots: [&[&str]; 3], result: Value, mode: &str) -> Fields {
-        let list = |s: &[&str]| Value::List(s.iter().map(|p| Value::str(*p)).collect());
-        let teams = Fields::new().with("team1", list(slots[0])).with("team2", list(slots[1])).with("team3", list(slots[2]));
-        Fields::new()
-            .with("fest_id", Value::str(fest))
-            .with("request_id", Value::str(request))
-            .with("teams", Value::Map(teams))
-            .with("team_result", result)
-            .with("fest_match_type", Value::str(mode))
+    fn played(fest: &str, request: &str, slots: [&[&str]; 3], won: usize, kind: &'static str) -> Played {
+        Played {
+            fest: fest.into(),
+            request: request.into(),
+            kind,
+            slots: slots.map(|s| s.iter().map(|p| (*p).to_owned()).collect()),
+            won: Some(won),
+            event: None,
+        }
     }
 
     #[test]
@@ -953,8 +1020,10 @@ mod tests {
         s.put(&f, T0).unwrap();
         assert_eq!(s.pick(&f, "u1", "charlie", "US", T0).unwrap_err().0, code::INVALID_ARGUMENT, "two teams");
         assert_eq!(s.pick(&f, "u1", "alpha", "US", T0 - 1).unwrap_err().0, code::FAILED_PRECONDITION);
-        assert_eq!(s.pick(&f, "u1", "Alpha", "US", T0).unwrap(), ("alpha".into(), true));
-        assert_eq!(s.pick(&f, "u1", "bravo", "US", T0 + 1).unwrap(), ("alpha".into(), false));
+        assert_eq!(s.pick(&f, "u1", "Alpha", "US", T0).unwrap(), ("alpha".into(), "US".into(), true));
+        // A later pick is answered with the first, region too; a region is a short word whatever is sent.
+        assert_eq!(s.pick(&f, "u1", "bravo", "EU", T0 + 1).unwrap(), ("alpha".into(), "US".into(), false));
+        assert_eq!(s.pick(&f, "u3", "bravo", "a very long/region", T0 + 1).unwrap().1, "averylon");
         assert_eq!(s.entry("JUEA-1", "u1").unwrap(), Some(("alpha".into(), "US".into())));
         assert_eq!(s.pick(&f, "u2", "bravo", "US", T0 + 72 * H).unwrap_err().0, code::FAILED_PRECONDITION, "not once it ended");
     }
@@ -968,15 +1037,42 @@ mod tests {
             s.pick(&f, u, t, "US", T0).unwrap();
         }
         let play = T0 + 25 * H;
-        let v = verdict("JUEA-1", "m1", [&["a1", "a2"], &["b1", "b2"], &[]], Value::str("team2"), "regular");
+        let v = played("JUEA-1", "m1", [&["a1", "a2"], &["b1", "b2"], &[]], 1, "regular");
         assert!(!s.count(&v, T0 + 1).unwrap(), "not before it starts");
         assert!(s.count(&v, play).unwrap());
         assert!(!s.count(&v, play + 1).unwrap(), "once");
-        let tri = verdict("JUEA-1", "m2", [&["a1"], &["b1"], &["c1"]], Value::str("team1"), "tricolor");
+        let tri = played("JUEA-1", "m2", [&["a1"], &["b1"], &["c1"]], 0, "tricolor");
         assert!(!s.count(&tri, play).unwrap(), "Tricolor is of the second half");
         assert!(s.count(&tri, T0 + 49 * H).unwrap());
-        let other = verdict("JUEA-9", "m3", [&["a1"], &["b1"], &[]], Value::str("team1"), "regular");
+        let other = played("JUEA-9", "m3", [&["a1"], &["b1"], &[]], 0, "regular");
         assert!(!s.count(&other, play).unwrap(), "a festival it does not run");
+        assert!(!s.count(&played("JUEA-1", "m4", [&["a1"], &[], &[]], 0, "regular"), play).unwrap(), "a side with nobody");
+        assert!(!s.count(&played("JUEA-1", "tenants/x", [&["a1"], &["b1"], &[]], 0, "regular"), play).unwrap(), "a name no game reads");
+        let winner = |request: &str| -> String {
+            s.db.with(|t| t.query_row("SELECT winner FROM fest_matches WHERE request = ?1", [request], |r| r.get(0)).map_err(db::failed)).unwrap()
+        };
+        assert_eq!(winner("m1"), "bravo");
+        // Alpha against alpha shows nothing of the teams; nor does a side whose players are level.
+        assert!(s.count(&played("JUEA-1", "m5", [&["a1"], &["a2"], &[]], 0, "regular"), play).unwrap());
+        assert_eq!(winner("m5"), "");
+        assert!(s.count(&played("JUEA-1", "m6", [&["a1", "b1"], &["b2"], &[]], 0, "regular"), play).unwrap());
+        assert_eq!(winner("m6"), "");
+    }
+
+    #[test]
+    fn only_a_festival_battles_session_counts_and_never_a_consoles_text() {
+        assert_eq!(kind_of("fest_match_regular_normal_config"), Some("regular"));
+        assert_eq!(kind_of("fest_match_challenge_oneshot_config"), Some("challenge"));
+        assert_eq!(kind_of("fest_match_tricolor_config"), Some("tricolor"));
+        assert_eq!(kind_of("private_match_config"), None);
+        assert_eq!(kind_of("regular_match_config"), None);
+        assert_eq!(big_win("100x").as_deref(), Some("100x"));
+        assert_eq!(big_win(" 333X ").as_deref(), Some("333x"));
+        for no in ["", "0", "Normal", "x", "12345x", "tenants/t/users/x", "10x/../y"] {
+            assert_eq!(big_win(no), None, "{no}");
+        }
+        assert!(match_name("20261227T220000_7a3a0e98-e2a4-4e1e-963f-54a3e7664e3c"));
+        assert!(!match_name("a/b") && !match_name("") && !match_name(&"m".repeat(97)));
     }
 
     #[test]
@@ -988,20 +1084,22 @@ mod tests {
             s.pick(&f, u, t, "US", T0).unwrap();
         }
         let mut n = 0;
-        let mut play = |slots: [&[&str]; 3], won: &str, mode: &str, at: u64| {
+        let mut play = |slots: [&[&str]; 3], won: usize, kind: &'static str, at: u64| {
             n += 1;
-            s.count(&verdict("JUEA-1", &format!("m{n}"), slots, Value::str(won), mode), at).unwrap();
+            s.count(&played("JUEA-1", &format!("m{n}"), slots, won, kind), at).unwrap();
         };
-        play([&["b1"], &["a1"], &[]], "team1", "regular", T0 + 25 * H);
-        play([&["b1"], &["c1"], &[]], "team1", "challenge", T0 + 26 * H);
-        play([&["a1"], &["b1"], &["c1"]], "team3", "tricolor", T0 + 50 * H);
+        play([&["b1"], &["a1"], &[]], 0, "regular", T0 + 25 * H);
+        play([&["b1"], &["c1"], &[]], 0, "challenge", T0 + 26 * H);
+        play([&["a1"], &["b1"], &["c1"]], 2, "tricolor", T0 + 50 * H);
         assert_eq!(s.standings(&f, T0 + 47 * H).unwrap().midterm, None, "nothing before halfway");
         let half = s.standings(&f, T0 + 49 * H).unwrap();
         assert_eq!(half.phase, Phase::SecondHalf);
         let mid = half.midterm.unwrap();
         assert_eq!(ranked(&mid)[0], "bravo", "bravo won both battles of the first half");
         assert!(half.categories.is_none());
-        let end = s.standings(&f, T0 + 73 * H).unwrap();
+        // The results come at the end, while the game is still told of the festival; they do not change after it.
+        let end = s.standings(&f, T0 + 72 * H).unwrap();
+        assert_eq!(end.categories, s.standings(&f, T0 + 73 * H).unwrap().categories);
         let cats = end.categories.unwrap();
         assert_eq!(cats[&Category::PlayerCount], vec![("alpha".into(), 0.6), ("bravo".into(), 0.2), ("charlie".into(), 0.2)]);
         assert_eq!(cats[&Category::Regular][1], ("bravo".into(), 1.0));
@@ -1042,11 +1140,14 @@ mod tests {
         assert_eq!(lobby::wire::str_field(&got, 2).unwrap().as_deref(), Some("bravo"));
         let result = entry(format!("{}/festResults/JUEA-1", crate::TENANT));
         assert_eq!(s.answer(crate::TENANT, toyohr::GET_FEST_RESULT, "u1", &result, T0 + 30 * H).unwrap().unwrap_err().0, code::NOT_FOUND);
-        assert!(s.answer(crate::TENANT, toyohr::GET_FEST_RESULT, "u1", &result, T0 + 49 * H).unwrap().is_ok());
-        let mut v = verdict("JUEA-1", "m1", [&["u1"], &["x"], &[]], Value::str("team1"), "regular");
-        v.set("event_type", Value::str("100x"));
+        let half = s.answer(crate::TENANT, toyohr::GET_FEST_RESULT, "u1", &result, T0 + 49 * H).unwrap().unwrap();
+        assert!(lobby::wire::bytes_field(&half, 3).unwrap().is_some() && lobby::wire::bytes_field(&half, 4).unwrap().is_none());
+        // From the end, while the game is told of the festival: the results and the points.
+        let end = s.answer(crate::TENANT, toyohr::GET_FEST_RESULT, "u1", &result, T0 + 72 * H).unwrap().unwrap();
+        assert!(lobby::wire::bytes_field(&end, 4).unwrap().is_some() && lobby::wire::bytes_field(&end, 5).unwrap().is_some());
+        let v = Played { event: big_win("100x"), ..played("JUEA-1", "m1", [&["u1"], &["x"], &[]], 0, "regular") };
         s.count(&v, T0 + 25 * H).unwrap();
-        let news = s.news("JUEA-1").unwrap();
+        let news = s.news(crate::TENANT, "JUEA-1").unwrap();
         assert_eq!(news.len(), 1);
         assert_eq!((news[0].team.as_str(), news[0].kind.as_str(), news[0].winners.clone()), ("bravo", "100x", vec!["u1".to_owned()]));
     }
@@ -1057,6 +1158,9 @@ mod tests {
         assert_eq!(time("2024-02-29T12:34:56Z"), Ok(1_709_210_096));
         assert_eq!(time("1798300800"), Ok(1_798_300_800));
         assert!(time("2026-13-01T00:00:00Z").is_err() && time("yesterday").is_err());
+        // Days that do not exist, signs, and milliseconds.
+        assert!(time("2027-02-29T00:00:00Z").is_err() && time("2027-02-31T00:00:00Z").is_err());
+        assert!(time("2027-01-01T-1:00:00Z").is_err() && time("1798300800000").is_err());
         let text = "# a test\nid = JUEA-00001\ntitle = Which?\ndescription = one\\ntwo\nalpha = Cocoa | 🍫\nbravo = Cane\n\
                     open = 2027-01-01T00:00:00Z\nstart = 2027-01-02T00:00:00Z\nmid = 2027-01-03T00:00:00Z\n\
                     end = 2027-01-04T00:00:00Z\nclose = 2027-01-04T00:10:00Z\nnotice_key = k\nenabled = false\n";
