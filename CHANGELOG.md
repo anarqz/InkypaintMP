@@ -7,6 +7,14 @@
   nobody can make yet.
 - **Inkypaint's overlay shows this server.** The lobby serves the pages of its Matchmaking, Friends and Splatfest tabs, in the shapes
   LinkSol Network's server gives them. Whoever runs a server of their own needs the new Caddyfile.
+- **The overlay's tabs show the server you play on.** While the mod holds a seat it tells Inkypaint's launcher which server and
+  with which pass (`mod-settings/inkypaintmp-online.json`), and the launcher's overlay shows that server's matchmaking, friends
+  and festivals instead of only the Quick tab. This needs Inkypaint 0.4.1-infinity.4 or newer.
+- **The delivery cache comes from the server.** The mod fetches what the server delivers (its news, a festival's pack) into the
+  game's delivery folder, as Inkypaint's launcher fetches LinkSol's.
+- **Linux.** The mod's archive has its plugin for Linux too, and `infinity.json` names the files of both systems. Inkypaint
+  itself comes to Linux with its AppImage, which its next release brings.
+- Inkypaint 0.4.1-infinity.3.
 - **Drawings in the plaza.** Post a drawing, and everybody on the server sees it, your friends' first. You can like and report posts.
   The server has to have this version too.
 - **The server keeps everything in one database**, `inkypaintmp.db`, and takes the players' saves of the versions before into it at the

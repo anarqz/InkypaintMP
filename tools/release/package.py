@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 the InkypaintMP contributors. Part of InkypaintMP.
-"""Makes dist/InkypaintMP-<version>.zip, the mod for Windows as a launcher installs it, and dist/SHA256SUMS.
+"""Makes dist/InkypaintMP-<version>.zip, the mod as a launcher installs it, and dist/SHA256SUMS.
 
     cargo build --release --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod
-    python tools/release/package.py
+    python tools/release/package.py [--linux libinkypaintmp_mod.so]
 
-The licence texts of all that is in the mod are gathered from the packages themselves.
+The mod's plugin for Windows is the one just built; `--linux` adds the one built on Linux. Inkypaint's runtime loads the
+one of its system from `plugin/` (a `.dll` on Windows, a `.so` on Linux), so one archive serves both. The licence texts
+of all that is in the mod are gathered from the packages themselves.
 """
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -58,6 +61,9 @@ def licences() -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--linux", type=Path, help="the plugin built for Linux, libinkypaintmp_mod.so")
+    args = parser.parse_args()
     version = (ROOT / "VERSION").read_text("utf-8").strip()
     if f'version = "{version}"' not in (ROOT / "rust/Cargo.toml").read_text("utf-8"):
         sys.exit(f"rust/Cargo.toml has another version than VERSION, {version}")
@@ -69,6 +75,8 @@ def main() -> None:
         "NOTICE.md": (ROOT / "NOTICE.md").read_bytes(),
         "LICENSES.txt": licences().encode(),
     }
+    if args.linux:
+        files["plugin/libinkypaintmp_mod.so"] = args.linux.read_bytes()
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
     target = dist / f"{NAME}-{version}.zip"
@@ -76,7 +84,7 @@ def main() -> None:
         for name, data in files.items():
             info = zipfile.ZipInfo(f"{MOD}/{name}", (2026, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
+            info.external_attr = (0o755 if name.endswith(".so") else 0o644) << 16
             z.writestr(info, data)
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
     (dist / "SHA256SUMS").write_text(f"{digest}  {target.name}\n", "utf-8", newline="\n")

@@ -1,6 +1,7 @@
 # The mod's release, built from source on GitHub's runners.
 #
-# - Pushing the tag v<VERSION> builds InkypaintMP-<version>.zip, nx-patch.zip (the patch for the Switch, nx/README.md) and
+# - Pushing the tag v<VERSION> builds InkypaintMP-<version>.zip (the mod's plugin for Windows and for Linux), nx-patch.zip
+#   (the patch for the Switch, nx/README.md) and
 #   SHA256SUMS, and puts them with infinity.json into a DRAFT release that has this version's entry of CHANGELOG.md as its notes.
 #   Publishing it stays a step of its own: a launcher never sees a draft.
 # - Run it by hand (Actions > Release > Run workflow) to build the same files without a release.
@@ -16,7 +17,23 @@ permissions:
   contents: read
 
 jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - run: cargo test --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod -p inkypaintmp-rules
+      - run: cargo build --release --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-plugin
+          path: rust/target/release/libinkypaintmp_mod.so
+          if-no-files-found: error
+
   build:
+    needs: linux
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -32,7 +49,11 @@ jobs:
           python-version: "3.13"
       - run: cargo test --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod -p inkypaintmp-rules
       - run: cargo build --release --locked --manifest-path rust/Cargo.toml -p inkypaintmp-mod
-      - run: python -X utf8 tools/release/package.py
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-plugin
+          path: linux-plugin
+      - run: python -X utf8 tools/release/package.py --linux linux-plugin/libinkypaintmp_mod.so
       - uses: actions/upload-artifact@v7
         with:
           name: InkypaintMP

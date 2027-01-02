@@ -8,7 +8,7 @@
   "tile_seed": "#5",
   "credits": "LinkSol Network and the contributors of Inkypaint",
   "repo": "anarqz/Inkypaint",
-  "version": "0.4.1-infinity.2",
+  "version": "0.4.1-infinity.3",
   "version_file": "VERSION",
   "disk_bytes": 32212254720,
   "memory_bytes": 17179869184,
@@ -18,10 +18,10 @@
     "windows-x64": [
       {
         "repo": "anarqz/Inkypaint",
-        "tag": "v0.4.1-infinity.2",
-        "name": "Inkypaint-0.4.1-infinity.2-Windows-x64.zip",
-        "size": 320692759,
-        "sha256": "bd4f8c22afd6e6c1c5a97b85cdd72fa3359453a75f3e502b093fbac4eecd65d7",
+        "tag": "v0.4.1-infinity.3",
+        "name": "Inkypaint-0.4.1-infinity.3-Windows-x64.zip",
+        "size": 311318883,
+        "sha256": "9dd46ddb1752dd70ade5adc4da57a897e1d2469fa226616a775fc4dffe932d9d",
         "strip": "Inkypaint/",
         "avx2": true
       }
@@ -29,7 +29,8 @@
   },
   "front_end": {
     "program": [
-      "inkypaint.exe"
+      "inkypaint.exe",
+      "inkypaint"
     ],
     "args": [
       "--library",
@@ -96,7 +97,8 @@
     ],
     "prepare": {
       "program": [
-        "toolchain/bin/python.exe"
+        "toolchain/bin/python.exe",
+        "toolchain/bin/python3"
       ],
       "args": [
         "-I",
@@ -112,13 +114,14 @@
       "done": [
         "{data}/setup-complete",
         "{data}/work/extract/RomFS.img",
-        "{data}/work/pc/build/aot/inkypaint-aot-run.exe"
+        "{data}/work/pc/build/aot/inkypaint-aot-run{exe}"
       ],
       "keeps_copy": true
     },
     "start": {
       "program": [
-        "toolchain/bin/python.exe"
+        "toolchain/bin/python.exe",
+        "toolchain/bin/python3"
       ],
       "args": [
         "-I",
@@ -140,7 +143,6 @@
         "new": {
           "tv_resolution": "1080p",
           "fullscreen": "0",
-          "fps_limit": "60",
           "vsync": "1"
         }
       }
@@ -314,6 +316,11 @@
     "system": {
       "windows": {
         "version": "10",
+        "graphics": {
+          "vulkan": "1.1"
+        }
+      },
+      "linux": {
         "graphics": {
           "vulkan": "1.1"
         }
