@@ -31,6 +31,9 @@ const MAX_FILE: u64 = 16 << 20;
 pub const MAX_TOTAL: u64 = 256 << 20;
 /// The file the mod puts in each region's folder (`us-default/none.txt`): the game wants one there.
 pub const OWN: &str = "none.txt";
+/// How often a busy server is asked again for a file, and how long apart.
+const BUSY_TRIES: usize = 3;
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long a file may take to come.
 const FILE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -136,18 +139,34 @@ pub fn fetch(http: &Http, server: &str, pass: &str, folder: &Path, known: &mut K
         _ => wanted(&r.body).ok_or("the list is not one (not JSON, or over 1 MiB)")?,
     };
     prune(folder, &list.iter().map(|(d, f, _)| (d.clone(), f.clone())).collect(), known);
-    let (mut new, mut total, mut first_error) = (0, 0u64, None);
+    // What is there already counts first: the budget is for all the server delivers.
+    let mut missing = Vec::new();
+    let mut total = 0u64;
     for (dir, name, sha) in list {
-        let file = folder.join(&dir).join(&name);
-        match sha_of(&file, known) {
-            Some((len, got)) if got == sha => {
-                total += len;
-                continue;
-            }
-            _ => {}
+        match sha_of(&folder.join(&dir).join(&name), known) {
+            Some((len, got)) if got == sha => total += len,
+            _ => missing.push((dir, name, sha)),
         }
-        let got = http
-            .fetch(&format!("{server}/emulator/v1/bcat/{TITLE}/{dir}/{name}"), &auth, MAX_FILE.min(MAX_TOTAL.saturating_sub(total)), FILE_WAIT)
+    }
+    let (mut new, mut first_error) = (0, None);
+    for (dir, name, sha) in missing {
+        let file = folder.join(&dir).join(&name);
+        let left = MAX_FILE.min(MAX_TOTAL.saturating_sub(total));
+        if left == 0 {
+            first_error.get_or_insert(format!("{dir}/{name}: over the {} MiB the server may fill", MAX_TOTAL >> 20));
+            continue;
+        }
+        let url = format!("{server}/emulator/v1/bcat/{TITLE}/{dir}/{name}");
+        // A busy server (503) is asked again a few times, a few seconds apart.
+        let mut asked = http.fetch(&url, &auth, left, FILE_WAIT);
+        for _ in 0..BUSY_TRIES {
+            if !matches!(asked, Ok((503, _))) {
+                break;
+            }
+            std::thread::sleep(BUSY_WAIT);
+            asked = http.fetch(&url, &auth, left, FILE_WAIT);
+        }
+        let got = asked
             .and_then(|(status, bytes)| match status {
                 200..=299 if hex(&Sha256::digest(&bytes)) == sha => Ok(bytes),
                 200..=299 => Err("not the content the list names".to_owned()),

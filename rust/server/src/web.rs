@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -61,6 +61,9 @@ const MAX_FOLDERS: usize = 64;
 const MAX_FILES: usize = 256;
 const MAX_FILE: u64 = 16 << 20;
 const FILES_AT_ONCE: usize = 4;
+/// How long a caller waits for its turn to be sent a file, and how long one sending keeps its turn at most.
+const SEND_WAIT: Duration = Duration::from_secs(20);
+const SEND_LONGEST: Duration = Duration::from_secs(120);
 
 /// The settings of the web pages.
 #[derive(Clone, Debug, Default)]
@@ -600,10 +603,19 @@ async fn bcat_file(State(w): State<Arc<Web>>, headers: HeaderMap, Path((title, d
     let ok = title.len() == 16 && title.bytes().all(|b| b.is_ascii_hexdigit()) && cache_name(&dir) && cache_name(&file);
     let Some(root) = w.settings.bcat.as_ref().filter(|_| ok) else { return error(StatusCode::NOT_FOUND, "No such file.") };
     let path = root.join(title).join(dir).join(file);
-    // A few at once, each read whole (up to 16 MiB) and held until it is sent; more are asked to come again.
-    let Ok(sending) = w.sending.clone().try_acquire_owned() else {
+    // A few at once, each read whole (up to 16 MiB) and held until it is sent, or two minutes at most. The others wait
+    // their turn a while, then are asked to come again.
+    let Ok(Ok(sending)) = tokio::time::timeout(SEND_WAIT, w.sending.clone().acquire_owned()).await else {
         return ([(header::RETRY_AFTER, "5")], error(StatusCode::SERVICE_UNAVAILABLE, "Busy: ask again in a moment.")).into_response();
     };
+    let sending = Arc::new(Mutex::new(Some(sending)));
+    tokio::spawn({
+        let sending = sending.clone();
+        async move {
+            tokio::time::sleep(SEND_LONGEST).await;
+            drop(sending.lock().unwrap_or_else(|e| e.into_inner()).take());
+        }
+    });
     let read = off(move || match std::fs::metadata(&path) {
         Ok(m) if m.is_file() && m.len() <= MAX_FILE => std::fs::read(&path).ok(),
         _ => None,
@@ -613,7 +625,7 @@ async fn bcat_file(State(w): State<Arc<Web>>, headers: HeaderMap, Path((title, d
             use futures_util::stream::{self, StreamExt};
             let data = stream::once(async move { Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(bytes)) });
             // Asked for once the data is gone to the connection: the permit goes with it.
-            let done = stream::once(async move { drop(sending) }).filter_map(|()| async { None });
+            let done = stream::once(async move { drop(sending.lock().unwrap_or_else(|e| e.into_inner()).take()) }).filter_map(|()| async { None });
             ([(header::CONTENT_TYPE, "application/octet-stream")], axum::body::Body::from_stream(data.chain(done))).into_response()
         }
         None => error(StatusCode::NOT_FOUND, "No such file."),

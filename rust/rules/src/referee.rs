@@ -14,15 +14,16 @@
 //!
 //! A festival battle's session (its config is `fest_match_*`, made by matchmaking) counts each match that ended for the
 //! festival ([`Fests::count`]). What counts is what more than half of the players' consoles said: the festival, the
-//! teams and the event their requests named (a report never changes these), and the winner their reports named. Only
-//! the players the session had when the match was asked for are counted. A room's match never counts, though a player
-//! may give it any config, nor does a private battle's or a party's.
+//! teams and the event their requests named (the teams the server made when the requests name none), and the winner
+//! their reports named, once more than half of the players named the same one, or all reported. Only the players the
+//! session had when the match was asked for are counted. A room's match never counts, though a player may give it any
+//! config, nor does a private battle's or a party's. The result every console reads is made as for any match.
 
 use std::collections::BTreeMap;
 
 use lobby::value::{Document, Fields, Value};
 use lobby::{users, SessionRules};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::fest::{self, Fests, Played};
 
@@ -44,9 +45,6 @@ const MAX_OPEN: usize = 4;
 const MAX_NAME: usize = 160;
 /// Ended matches a session remembers.
 const MAX_ENDED: usize = 16;
-
-/// What a festival match is, as each console's request says it: the server counts what most of them say.
-const CLAIMED: [&str; 3] = ["fest_id", "teams", "event_type"];
 
 /// What a result may take over from a console's request or report. Anything else in them is left out.
 const FIELDS: [&str; 52] = [
@@ -73,8 +71,33 @@ struct Match {
     /// The session's members when it was asked for, and the slot each report named the winner.
     players: Vec<String>,
     said_won: Vec<Option<usize>>,
-    /// What each console's request said the match is ([`CLAIMED`]), by its player: a festival battle's only.
-    claims: Vec<(String, Fields)>,
+    /// What each console's request said the match is, by its player: a festival battle's only.
+    claims: Vec<(String, Claim)>,
+    /// The teams the server made when it was asked for, for a request that names none.
+    made_teams: Fields,
+    /// It was counted for its festival, or will never be.
+    counted: bool,
+}
+
+/// What one console's request says a festival match is, as the server compares it: the festival, the event, and the
+/// players of each slot in the order of their ids (`None`: the request named no teams).
+#[derive(Clone, Debug, PartialEq)]
+struct Claim {
+    fest: String,
+    event: String,
+    teams: Option<[Vec<String>; 3]>,
+}
+
+fn claim_of(said: &Fields) -> Claim {
+    let text = |k: &str| said.get(k).and_then(Value::as_str).unwrap_or_default().trim().to_owned();
+    let teams = said.contains("teams").then(|| {
+        ["team1", "team2", "team3"].map(|t| {
+            let mut slot = fest::slot(said, t);
+            slot.sort_by(|a, b| users::tail(a).cmp(users::tail(b)));
+            slot
+        })
+    });
+    Claim { fest: text("fest_id"), event: text("event_type").to_ascii_lowercase(), teams }
 }
 
 impl Match {
@@ -171,7 +194,7 @@ impl Referee {
 
     fn open(&mut self, writer: &str, before: &str, of: &str, said: &Fields, members: &[(u32, String)], now: f64) -> Vec<Document> {
         let counts = self.fests.is_some();
-        let claim = || (writer.to_owned(), Fields(said.0.iter().filter(|(k, _)| CLAIMED.contains(&k.as_str())).cloned().collect()));
+        let claim = || (writer.to_owned(), claim_of(said));
         // Every console asks; the first one's match stands. What each says is kept for the count.
         if let Some(m) = self.matches.get_mut(of) {
             if counts && m.status != OVER && !m.claims.iter().any(|(w, _)| users::same_user(w, writer)) {
@@ -188,6 +211,7 @@ impl Referee {
         }
         let fields = self.verdict(Fields::new(), said, of, members);
         let players = members.iter().map(|(_, user)| user.clone()).collect();
+        let made_teams = Fields(fields.0.iter().filter(|(k, _)| k == "teams").cloned().collect());
         let m = Match {
             name: format!("{before}{RESULT}{of}"),
             fields,
@@ -199,6 +223,8 @@ impl Referee {
             players,
             said_won: Vec::new(),
             claims: if counts { vec![claim()] } else { Vec::new() },
+            made_teams,
+            counted: !counts,
         };
         let document = m.document(now);
         self.matches.insert(of.to_owned(), m);
@@ -218,12 +244,7 @@ impl Referee {
     fn end(&mut self, writer: &str, of: &str, said: &Fields, members: &[(u32, String)], now: f64) -> Vec<Document> {
         let Some(m) = self.matches.get(of) else { return Vec::new() };
         let again = m.reported.iter().any(|r| users::same_user(r, writer));
-        // The first report has the results; the others only say that their console waits for them. What a festival
-        // match is stays as it was asked for.
-        let said = match self.fests {
-            Some(_) => &Fields(said.0.iter().filter(|(k, _)| !CLAIMED.contains(&k.as_str())).cloned().collect()),
-            None => said,
-        };
+        // The first report has the results; the others only say that their console waits for them.
         let results = m.first_report.is_none().then(|| self.verdict(m.fields.clone(), said, of, members));
         let m = self.matches.get_mut(of).expect("just read");
         if let Some(fields) = results {
@@ -234,6 +255,8 @@ impl Referee {
             m.said_won.push(fest::winning_slot(said.get("team_result")));
         }
         if m.status == OVER {
+            // A report after the end may be the one that makes most of them agree.
+            counted(self.fests.as_ref(), m, now);
             return if again { Vec::new() } else { vec![m.document(now)] };
         }
         if !members.iter().all(|(_, user)| m.reported.iter().any(|r| users::same_user(r, user))) {
@@ -245,40 +268,58 @@ impl Referee {
     }
 }
 
-/// The slot most reports named the winner: more than half of them. `None` when they do not agree so.
-fn agreed(said: &[Option<usize>]) -> Option<usize> {
+/// The slot more than half of the `players` named the winner in their reports. `None` when not so many agree.
+fn agreed(said: &[Option<usize>], players: usize) -> Option<usize> {
     let most = said.iter().flatten().copied().max_by_key(|s| said.iter().filter(|o| **o == Some(*s)).count())?;
-    (said.iter().filter(|o| **o == Some(most)).count() * 2 > said.len()).then_some(most)
+    (said.iter().filter(|o| **o == Some(most)).count() * 2 > players).then_some(most)
 }
 
 /// What more than half of the players' consoles asked for: the match as they all see it. `None` when they do not agree so.
-fn claimed(m: &Match) -> Option<&Fields> {
+fn claimed(m: &Match) -> Option<&Claim> {
     let most = m.claims.iter().map(|(_, c)| c).max_by_key(|c| m.claims.iter().filter(|(_, o)| o == *c).count())?;
     (m.claims.iter().filter(|(_, o)| o == most).count() * 2 > m.players.len()).then_some(most)
 }
 
-/// What the server saw of a match that ended: the festival, the event and the slots most consoles asked for, of the
-/// players the session had. `None` when most consoles did not ask for the same.
+/// What the server saw of a match that ended: the festival, the event and the slots most consoles asked for (or the
+/// server's own teams), of the players the session had. `None` when most consoles did not ask for the same.
 fn played(m: &Match, kind: &'static str) -> Option<Played> {
     let said = claimed(m)?;
     let mut slots: [Vec<String>; 3] = Default::default();
     for (i, name) in ["team1", "team2", "team3"].iter().enumerate() {
-        slots[i] = fest::slot(said, name)
-            .iter()
-            .filter_map(|said| m.players.iter().find(|p| users::same_user(p, said)).cloned())
-            .collect();
+        let named = match &said.teams {
+            Some(teams) => teams[i].clone(),
+            None => fest::slot(&m.made_teams, name),
+        };
+        slots[i] = named.iter().filter_map(|n| m.players.iter().find(|p| users::same_user(p, n)).cloned()).collect();
     }
-    let text = |k: &str| said.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
     let request = m.fields.get("request_id").and_then(Value::as_str).unwrap_or_default().to_owned();
-    Some(Played { fest: text("fest_id"), request, kind, slots, won: agreed(&m.said_won), event: fest::big_win(&text("event_type")) })
+    let won = agreed(&m.said_won, m.players.len());
+    Some(Played { fest: said.fest.clone(), request, kind, slots, won, event: fest::big_win(&said.event) })
 }
 
-/// A match that ended is counted for its festival, if it was of one. What fails is in the log: the match ends all the same.
-fn counted(fests: Option<&(Fests, &'static str)>, m: &Match, now: f64) {
-    let Some((fests, kind)) = fests else { return };
-    let Some(p) = played(m, kind).filter(|p| !p.fest.is_empty()) else { return };
-    if let Err((code, why)) = fests.count(&p, now as u64) {
-        warn!(request = %p.request, fest = %p.fest, code, why, "a festival match could not be counted");
+/// A festival match that ended is counted once more than half of its players agree on the winner, or once all of them
+/// reported (with no winner if they do not agree). Why one is not counted is in the log: the match ends all the same.
+fn counted(fests: Option<&(Fests, &'static str)>, m: &mut Match, now: f64) {
+    let Some((fests, kind)) = fests.filter(|_| !m.counted) else { return };
+    let all = m.players.iter().all(|p| m.reported.iter().any(|r| users::same_user(r, p)));
+    if !all && agreed(&m.said_won, m.players.len()).is_none() {
+        return; // the reports still to come say more
+    }
+    m.counted = true;
+    let request = m.fields.get("request_id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let played = played(m, kind);
+    m.claims.clear();
+    let Some(p) = played else {
+        info!(request, "a festival match is not counted: most consoles did not ask for the same match");
+        return;
+    };
+    if p.fest.is_empty() {
+        return;
+    }
+    match fests.count(&p, now as u64) {
+        Ok(true) => {}
+        Ok(false) => info!(request, fest = %p.fest, "a festival match is not counted: not the running festival's battles, or not whole teams"),
+        Err((code, why)) => warn!(request = %p.request, fest = %p.fest, code, why, "a festival match could not be counted"),
     }
 }
 
@@ -467,11 +508,13 @@ mod tests {
 
     #[test]
     fn the_winner_is_the_one_most_reports_name() {
-        assert_eq!(agreed(&[Some(1), Some(1), Some(0)]), Some(1));
-        assert_eq!(agreed(&[Some(0)]), Some(0));
-        assert_eq!(agreed(&[Some(0), Some(1)]), None, "half is not most");
-        assert_eq!(agreed(&[None, None, Some(1)]), None);
-        assert_eq!(agreed(&[]), None);
+        assert_eq!(agreed(&[Some(1), Some(1), Some(0)], 3), Some(1));
+        assert_eq!(agreed(&[Some(0)], 1), Some(0));
+        assert_eq!(agreed(&[Some(0)], 8), None, "one report of eight players");
+        assert_eq!(agreed(&[Some(1); 5], 8), Some(1));
+        assert_eq!(agreed(&[Some(1); 4], 8), None, "half is not most");
+        assert_eq!(agreed(&[None, None, Some(1)], 3), None);
+        assert_eq!(agreed(&[], 0), None);
     }
 
     /// A festival match of eight players, in which one console forges what it can: its request's teams (a stranger in
@@ -524,6 +567,32 @@ mod tests {
         // A room (Rules::room_session) has no festival to count for, whatever its config.
         run(&mut Referee::new(SESSION, "fest_match_regular_normal_config", None), "r1");
         run(&mut Referee::new(SESSION, "fest_match_regular_normal_config", Some(fests.clone())), "m1");
+        // user-1 reports alone and early; the match ends 5 s later. The others report after it: bravo still wins.
+        let mut early = Referee::new(SESSION, "fest_match_regular_normal_config", Some(fests.clone()));
+        for n in 1..=8 {
+            early.on_member_write(&format!("user-{n}"), "docs/@@RefereeRequest/m2", &honest, &eight, at);
+        }
+        early.on_member_write("user-1", "docs/@@RefereeReport/m2/User/user-1", &Fields::new().with("team_result", Value::str("team1")), &eight, at + 1.0);
+        early.tick(at + 1.0 + REPORTS_SECS);
+        for n in 2..=8 {
+            let report = Fields::new().with("team_result", Value::str("team2"));
+            early.on_member_write(&format!("user-{n}"), &format!("docs/@@RefereeReport/m2/User/user-{n}"), &report, &eight, at + 7.0);
+        }
+        // Consoles that list a team's players in another order, or name no teams at all, ask for the same match.
+        let reordered = honest.clone().with("teams", teams(&["user-4", "user-3", "stranger", "user-2", "user-1"], &["user-8", "user-7", "user-6", "user-5"]));
+        let bare = Fields::new().with("fest_id", Value::str("JUEA-1")).with("event_type", Value::str("10x"));
+        for (name, odd) in [("m3", &reordered), ("m4", &bare)] {
+            let mut r = Referee::new(SESSION, "fest_match_regular_normal_config", Some(fests.clone()));
+            for n in 1..=8 {
+                let request = if name == "m4" || n % 2 == 0 { odd } else { &honest };
+                r.on_member_write(&format!("user-{n}"), &format!("docs/@@RefereeRequest/{name}"), request, &eight, at);
+            }
+            // The server's own teams take turns: user-1, 3, 5, 7 against 2, 4, 6, 8, level by picks. team2 is named.
+            for n in 1..=8 {
+                let report = Fields::new().with("team_result", Value::str("team2"));
+                r.on_member_write(&format!("user-{n}"), &format!("docs/@@RefereeReport/{name}/User/user-{n}"), &report, &eight, at + 1.0);
+            }
+        }
         // One player alone, on both sides, who reports their own win: not whole teams.
         let mut alone = Referee::new(SESSION, "fest_match_regular_normal_config", Some(fests.clone()));
         let me = [(1, "user-1".to_owned())];
@@ -537,7 +606,8 @@ mod tests {
                 all
             })
             .unwrap();
-        assert_eq!(rows, [("m1".to_owned(), "bravo".to_owned(), "10x".to_owned())], "the festival battle only, as most consoles said it");
+        let want = |request: &str, winner: &str| (request.to_owned(), winner.to_owned(), if winner.is_empty() { String::new() } else { "10x".to_owned() });
+        assert_eq!(rows, [want("m1", "bravo"), want("m2", "bravo"), want("m3", "bravo"), want("m4", "")], "festival battles only, as most consoles said them");
         let players: i64 = db.with(|t| t.query_row("SELECT COUNT(*) FROM fest_plays WHERE user = 'stranger'", [], |r| r.get(0)).map_err(crate::db::failed)).unwrap();
         assert_eq!(players, 0, "only the session's members");
     }

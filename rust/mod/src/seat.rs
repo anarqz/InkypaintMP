@@ -35,12 +35,14 @@ const FIRST_WAIT: Duration = Duration::from_secs(5);
 const LONGEST_WAIT: Duration = Duration::from_secs(120);
 /// An empty friend list may be one that has not come yet: it is believed after this long.
 const NO_FRIENDS: Duration = Duration::from_secs(10);
-/// How long before its end the launcher stops using a pass it is handed: it may be on its way then.
-const PASS_MARGIN: u64 = 30;
+/// How long before its end the launcher stops using a pass it is handed: up to a minute may pass between the pass's
+/// making and the mod seeing it (the seat is asked after at least that often), and it may be on its way then.
+const PASS_MARGIN: u64 = 90;
 /// What Inkypaint's launcher reads to show this server in its overlay, beside the mod's settings.
 const HANDOFF: &str = "inkypaintmp-online.json";
-/// How often what the server delivers is fetched again.
+/// How often what the server delivers is fetched again, and how soon after a round that failed.
 const DELIVERY_EVERY: Duration = Duration::from_secs(600);
+const DELIVERY_AGAIN: Duration = Duration::from_secs(60);
 
 /// A server's address as passes name it. None: not one.
 pub fn server_address(text: &str) -> Option<String> {
@@ -89,8 +91,9 @@ pub struct Seat {
     shown: Mutex<Shown>,
     ending: Mutex<Ending>,
     moved: Condvar,
-    /// What the server delivers is being fetched, and what is known of the files fetched before.
+    /// What the server delivers is being fetched, the last round failed, and what is known of the files fetched before.
     delivering: Arc<AtomicBool>,
+    delivery_failed: Arc<AtomicBool>,
     known: Arc<Mutex<crate::delivery::Known>>,
 }
 
@@ -103,7 +106,7 @@ struct Ending {
 impl Seat {
     pub fn new(host: Host, folder: PathBuf) -> Seat {
         let (shown, ending, moved) = (Mutex::default(), Mutex::default(), Condvar::new());
-        Seat { host, folder, shown, ending, moved, delivering: Arc::default(), known: Arc::default() }
+        Seat { host, folder, shown, ending, moved, delivering: Arc::default(), delivery_failed: Arc::default(), known: Arc::default() }
     }
 
     pub fn shown(&self) -> MutexGuard<'_, Shown> {
@@ -335,9 +338,11 @@ impl Seat {
         if w.held.is_none() {
             return TICK;
         }
-        // The launcher gets each new pass as it comes, before the one it has runs out.
+        // The launcher gets each new pass as it comes, before the one it has runs out; a delivery that failed is tried
+        // again soon.
         if let Got::Pass(pass) = w.inf.server_pass(&w.server) {
             self.hand_off(w, Some(&pass));
+            self.deliver(w, &pass);
         }
         let Some(h) = &w.held else { return TICK };
         let bearer = format!("Bearer {}", h.key);
@@ -382,17 +387,22 @@ impl Seat {
     }
 
     /// Fetches what the server delivers into the game's delivery folder ([`crate::delivery`]), on a thread of its own
-    /// so that the seat never waits for it, and at most every [`DELIVERY_EVERY`].
+    /// so that the seat never waits for it, and at most every [`DELIVERY_EVERY`] ([`DELIVERY_AGAIN`] after a round that
+    /// failed).
     fn deliver(&self, w: &mut Work, pass: &str) {
-        if w.delivered.is_some_and(|at| at.elapsed() < DELIVERY_EVERY) || self.delivering.swap(true, Ordering::AcqRel) {
+        let every = if self.delivery_failed.load(Ordering::Acquire) { DELIVERY_AGAIN } else { DELIVERY_EVERY };
+        if w.delivered.is_some_and(|at| at.elapsed() < every) || self.delivering.swap(true, Ordering::AcqRel) {
             return;
         }
         w.delivered = Some(Instant::now());
         let (http, server, pass, folder, host, busy, known) =
             (w.http.clone(), w.server.clone(), pass.to_owned(), self.folder.join("news"), self.host, self.delivering.clone(), self.known.clone());
+        let failed = self.delivery_failed.clone();
         let started = std::thread::Builder::new().name("inkypaintmp-delivery".into()).spawn(move || {
             let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
-            match crate::delivery::fetch(&http, &server, &pass, &folder, &mut known) {
+            let got = crate::delivery::fetch(&http, &server, &pass, &folder, &mut known);
+            failed.store(got.is_err(), Ordering::Release);
+            match got {
                 Ok(0) => {}
                 Ok(n) => host.log(&format!("delivery cache: {n} new files from {server}")),
                 Err(e) => host.log(&format!("delivery cache of {server}: {e}")),
@@ -421,7 +431,8 @@ impl Seat {
             return;
         }
         let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
-        let expires = infinity::token::expires_of(pass).map_or(now + 60, |e| e.saturating_sub(PASS_MARGIN));
+        // How long the pass lasts, from now by this computer's clock: the launcher reads it by the same clock.
+        let expires = infinity::token::lasts(pass).map_or(now + 60, |l| now + l.as_secs().saturating_sub(PASS_MARGIN));
         let text = json!({"server": w.server, "token": pass, "expires": expires}).to_string();
         match write_private(&file, text.as_bytes()) {
             Ok(()) => w.handed = Some(pass.to_owned()),
